@@ -8,7 +8,11 @@ static UIColor *FBColor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 }
 
 static NSString *FBTrim(NSString *value) {
-    return [[value ?: @""] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (value == nil) {
+        value = @"";
+    }
+
+    return [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 @class FBBrowserManager;
