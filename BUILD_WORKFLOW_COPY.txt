@@ -1,9 +1,10 @@
 name: Build FloatingBrowser dylib
 
-on:
+'on':
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -11,25 +12,49 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+
     steps:
-      - name: Check out source
+      - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Install Theos and iOS SDKs
+      - name: Setup Theos
         uses: Randomblock1/theos-action@v1
 
-      - name: Compile FloatingBrowser.dylib
+      - name: Build and verify dylib
         shell: bash
         run: |
           set -euo pipefail
-          make clean || true
-          make
-          mkdir -p dist
-          find . -type f -name 'FloatingBrowser.dylib' -print -exec cp {} dist/FloatingBrowser.dylib \;
-          test -s dist/FloatingBrowser.dylib
-          file dist/FloatingBrowser.dylib
+          make clean
+          make FINALPACKAGE=1
 
-      - name: Upload compiled dylib
+          mkdir -p dist
+          candidate=""
+
+          while IFS= read -r path; do
+            case "$path" in
+              *.dSYM/*) continue ;;
+            esac
+
+            if /usr/bin/otool -hv "$path" 2>/dev/null | grep 'DYLIB' >/dev/null; then
+              candidate="$path"
+              break
+            fi
+          done < <(find . -type f -name 'FloatingBrowser.dylib' -print)
+
+          if [ -z "$candidate" ]; then
+            echo "ERROR: No loadable FloatingBrowser.dylib was found."
+            echo "All matching files found:"
+            find . -type f -name 'FloatingBrowser.dylib' -print || true
+            exit 1
+          fi
+
+          cp "$candidate" dist/FloatingBrowser.dylib
+          echo "Selected binary: $candidate"
+          file dist/FloatingBrowser.dylib
+          /usr/bin/otool -hv dist/FloatingBrowser.dylib
+          /usr/bin/lipo -info dist/FloatingBrowser.dylib
+
+      - name: Upload verified dylib
         uses: actions/upload-artifact@v4
         with:
           name: FloatingBrowser-dylib

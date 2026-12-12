@@ -8,11 +8,8 @@ static UIColor *FBColor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 }
 
 static NSString *FBTrim(NSString *value) {
-    if (value == nil) {
-        value = @"";
-    }
-
-    return [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *normalized = value ?: @"";
+    return [normalized stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 @class FBBrowserManager;
@@ -46,10 +43,20 @@ static NSString *FBTrim(NSString *value) {
 @property (nonatomic, strong) UIButton *pipButton;
 @property (nonatomic, strong) UIButton *menuButton;
 @property (nonatomic, strong) UIButton *closeButton;
+@property (nonatomic, strong) UIView *dragHandleView;
+@property (nonatomic, strong) UIButton *smallerButton;
+@property (nonatomic, strong) UIButton *largerButton;
 @property (nonatomic, assign) BOOL isMini;
 @property (nonatomic, assign) BOOL isMuted;
 @property (nonatomic, assign) BOOL blocksAds;
 @property (nonatomic, assign) BOOL isInstalling;
+@property (nonatomic, assign) CGFloat sizeScale;
+@property (nonatomic, assign) CGFloat panelCenterXRatio;
+@property (nonatomic, assign) CGFloat panelCenterYRatio;
+@property (nonatomic, assign) CGFloat launcherCenterXRatio;
+@property (nonatomic, assign) CGFloat launcherCenterYRatio;
+@property (nonatomic, assign) CGPoint dragStartPanelCenter;
+@property (nonatomic, assign) CGPoint dragStartLauncherCenter;
 @end
 
 @implementation FBOverlayRootView
@@ -68,30 +75,38 @@ static NSString *FBTrim(NSString *value) {
     [super layoutSubviews];
     CGFloat width = CGRectGetWidth(self.bounds);
     CGFloat height = CGRectGetHeight(self.bounds);
-    if (width <= 0 || height <= 0 || !self.manager) return;
+    if (width <= 0 || height <= 0 || !self.manager || !self.manager.panel || !self.manager.launcherButton) return;
 
-    CGFloat panelWidth;
-    CGFloat panelHeight;
-    CGFloat x;
-    CGFloat y;
+    BOOL landscape = width > height;
+    CGFloat maxWidth = MAX(1.0, width - 16.0);
+    CGFloat maxHeight = MAX(1.0, height - 16.0);
+    CGFloat baseWidth = MIN(width * (landscape ? 0.86 : 0.94), 1420.0);
+    CGFloat baseHeight = MIN(height * (landscape ? 0.74 : 0.78), 980.0);
+    CGFloat miniFactor = self.manager.isMini ? 0.62 : 1.0;
+    CGFloat scale = self.manager.sizeScale * miniFactor;
+    CGFloat minWidth = MIN(280.0, maxWidth);
+    CGFloat minHeight = MIN(190.0, maxHeight);
+    CGFloat panelWidth = MIN(MAX(baseWidth * scale, minWidth), maxWidth);
+    CGFloat panelHeight = MIN(MAX(baseHeight * scale, minHeight), maxHeight);
 
-    if (self.manager.isMini) {
-        panelWidth = MIN(330.0, width - 24.0);
-        panelHeight = MIN(228.0, height - 32.0);
-        x = MAX(12.0, width - panelWidth - 14.0);
-        y = MAX(12.0, height - panelHeight - 26.0);
-    } else {
-        BOOL landscape = width > height;
-        panelWidth = MIN(width * (landscape ? 0.86 : 0.94), 1420.0);
-        panelHeight = MIN(height * (landscape ? 0.70 : 0.78), 980.0);
-        x = (width - panelWidth) * 0.5;
-        y = MAX(12.0, height * (landscape ? 0.035 : 0.055));
-        if (y + panelHeight > height - 12.0) {
-            panelHeight = height - y - 12.0;
-        }
-    }
-    self.manager.panel.frame = CGRectMake(x, y, panelWidth, panelHeight);
-    self.manager.launcherButton.frame = CGRectMake(18.0, MAX(70.0, height * 0.46), 54.0, 54.0);
+    CGFloat centerX = self.manager.panelCenterXRatio * width;
+    CGFloat centerY = self.manager.panelCenterYRatio * height;
+    centerX = MIN(MAX(centerX, panelWidth * 0.5 + 8.0), width - panelWidth * 0.5 - 8.0);
+    centerY = MIN(MAX(centerY, panelHeight * 0.5 + 8.0), height - panelHeight * 0.5 - 8.0);
+    self.manager.panel.frame = CGRectMake(centerX - panelWidth * 0.5,
+                                          centerY - panelHeight * 0.5,
+                                          panelWidth,
+                                          panelHeight);
+
+    CGFloat launcherSize = 54.0;
+    CGFloat launcherCenterX = self.manager.launcherCenterXRatio * width;
+    CGFloat launcherCenterY = self.manager.launcherCenterYRatio * height;
+    launcherCenterX = MIN(MAX(launcherCenterX, launcherSize * 0.5 + 5.0), width - launcherSize * 0.5 - 5.0);
+    launcherCenterY = MIN(MAX(launcherCenterY, launcherSize * 0.5 + 8.0), height - launcherSize * 0.5 - 8.0);
+    self.manager.launcherButton.frame = CGRectMake(launcherCenterX - launcherSize * 0.5,
+                                                    launcherCenterY - launcherSize * 0.5,
+                                                    launcherSize,
+                                                    launcherSize);
 }
 
 @end
@@ -115,6 +130,18 @@ static NSString *FBTrim(NSString *value) {
         _isMuted = NO;
         _blocksAds = NO;
         _isMini = NO;
+
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        id savedScale = [defaults objectForKey:@"FBBrowserSizeScale"];
+        _sizeScale = savedScale ? MIN(1.20, MAX(0.55, [savedScale doubleValue])) : 1.0;
+        id panelX = [defaults objectForKey:@"FBBrowserPanelCenterX"];
+        id panelY = [defaults objectForKey:@"FBBrowserPanelCenterY"];
+        id launcherX = [defaults objectForKey:@"FBBrowserLauncherCenterX"];
+        id launcherY = [defaults objectForKey:@"FBBrowserLauncherCenterY"];
+        _panelCenterXRatio = panelX ? MIN(0.95, MAX(0.05, [panelX doubleValue])) : 0.50;
+        _panelCenterYRatio = panelY ? MIN(0.95, MAX(0.05, [panelY doubleValue])) : 0.42;
+        _launcherCenterXRatio = launcherX ? MIN(0.95, MAX(0.05, [launcherX doubleValue])) : 0.075;
+        _launcherCenterYRatio = launcherY ? MIN(0.95, MAX(0.05, [launcherY doubleValue])) : 0.50;
     }
     return self;
 }
@@ -205,6 +232,20 @@ static NSString *FBTrim(NSString *value) {
     self.panel.clipsToBounds = YES;
     [root addSubview:self.panel];
 
+    self.dragHandleView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.dragHandleView.backgroundColor = UIColor.clearColor;
+    self.dragHandleView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.panel addSubview:self.dragHandleView];
+    UIView *dragPill = [[UIView alloc] initWithFrame:CGRectZero];
+    dragPill.backgroundColor = FBColor(135, 141, 153, 230);
+    dragPill.layer.cornerRadius = 2.5;
+    dragPill.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.dragHandleView addSubview:dragPill];
+    UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanelPan:)];
+    panelPan.maximumNumberOfTouches = 1;
+    panelPan.cancelsTouchesInView = NO;
+    [self.dragHandleView addGestureRecognizer:panelPan];
+
     self.toolbarScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
     self.toolbarScroll.backgroundColor = FBColor(31, 33, 39, 255);
     self.toolbarScroll.showsHorizontalScrollIndicator = NO;
@@ -248,13 +289,16 @@ static NSString *FBTrim(NSString *value) {
     self.soundButton = [self buttonWithTitle:@"Âm: Web" width:72 background:FBColor(35, 77, 66, 255) action:@selector(toggleMute)];
     self.blockButton = [self buttonWithTitle:@"QC" width:42 background:FBColor(35, 77, 66, 255) action:@selector(toggleAdBlock)];
     self.pipButton = [self buttonWithTitle:@"PiP nhỏ" width:62 background:FBColor(26, 119, 78, 255) action:@selector(toggleMiniMode)];
+    self.smallerButton = [self buttonWithTitle:@"−" width:36 background:FBColor(64, 69, 80, 255) action:@selector(decreaseBrowserSize)];
+    self.largerButton = [self buttonWithTitle:@"＋" width:36 background:FBColor(64, 69, 80, 255) action:@selector(increaseBrowserSize)];
     self.menuButton = [self buttonWithTitle:@"Menu" width:54 background:FBColor(54, 58, 68, 255) action:@selector(showMenu)];
     self.closeButton = [self buttonWithTitle:@"✕" width:42 background:FBColor(148, 39, 47, 255) action:@selector(hideBrowser)];
 
     NSArray<UIView *> *items = @[
         self.backButton, self.forwardButton, self.reloadButton, self.addressField,
         self.goButton, self.bookmarkButton, self.hideButton, self.soundButton,
-        self.blockButton, self.pipButton, self.menuButton, self.closeButton
+        self.blockButton, self.pipButton, self.smallerButton, self.largerButton,
+        self.menuButton, self.closeButton
     ];
     for (UIView *item in items) [self.toolbarStack addArrangedSubview:item];
 
@@ -277,7 +321,16 @@ static NSString *FBTrim(NSString *value) {
     [self.webView addObserver:self forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:NULL];
 
     [NSLayoutConstraint activateConstraints:@[
-        [self.toolbarScroll.topAnchor constraintEqualToAnchor:self.panel.topAnchor],
+        [self.dragHandleView.topAnchor constraintEqualToAnchor:self.panel.topAnchor],
+        [self.dragHandleView.leadingAnchor constraintEqualToAnchor:self.panel.leadingAnchor],
+        [self.dragHandleView.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
+        [self.dragHandleView.heightAnchor constraintEqualToConstant:12.0],
+        [dragPill.centerXAnchor constraintEqualToAnchor:self.dragHandleView.centerXAnchor],
+        [dragPill.centerYAnchor constraintEqualToAnchor:self.dragHandleView.centerYAnchor],
+        [dragPill.widthAnchor constraintEqualToConstant:38.0],
+        [dragPill.heightAnchor constraintEqualToConstant:4.0],
+
+        [self.toolbarScroll.topAnchor constraintEqualToAnchor:self.dragHandleView.bottomAnchor],
         [self.toolbarScroll.leadingAnchor constraintEqualToAnchor:self.panel.leadingAnchor],
         [self.toolbarScroll.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
         [self.toolbarScroll.heightAnchor constraintEqualToConstant:58.0],
@@ -312,6 +365,10 @@ static NSString *FBTrim(NSString *value) {
     self.launcherButton.layer.shadowRadius = 8.0;
     self.launcherButton.layer.shadowOffset = CGSizeMake(0, 3);
     [self.launcherButton addTarget:self action:@selector(showBrowser) forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *launcherPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleLauncherPan:)];
+    launcherPan.maximumNumberOfTouches = 1;
+    launcherPan.cancelsTouchesInView = YES;
+    [self.launcherButton addGestureRecognizer:launcherPan];
     [root addSubview:self.launcherButton];
     self.launcherButton.hidden = YES;
 
@@ -440,12 +497,102 @@ static NSString *FBTrim(NSString *value) {
     return nil;
 }
 
+#pragma mark Floating layout, dragging and resizing
+
+- (void)saveLayoutPreferences {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setDouble:self.sizeScale forKey:@"FBBrowserSizeScale"];
+    [defaults setDouble:self.panelCenterXRatio forKey:@"FBBrowserPanelCenterX"];
+    [defaults setDouble:self.panelCenterYRatio forKey:@"FBBrowserPanelCenterY"];
+    [defaults setDouble:self.launcherCenterXRatio forKey:@"FBBrowserLauncherCenterX"];
+    [defaults setDouble:self.launcherCenterYRatio forKey:@"FBBrowserLauncherCenterY"];
+}
+
+- (void)handlePanelPan:(UIPanGestureRecognizer *)gesture {
+    if (!self.panel || !self.rootView) return;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        self.dragStartPanelCenter = self.panel.center;
+    } else if (gesture.state == UIGestureRecognizerStateChanged) {
+        CGPoint translation = [gesture translationInView:self.rootView];
+        CGPoint center = CGPointMake(self.dragStartPanelCenter.x + translation.x,
+                                     self.dragStartPanelCenter.y + translation.y);
+        CGFloat halfWidth = CGRectGetWidth(self.panel.bounds) * 0.5;
+        CGFloat halfHeight = CGRectGetHeight(self.panel.bounds) * 0.5;
+        CGFloat width = CGRectGetWidth(self.rootView.bounds);
+        CGFloat height = CGRectGetHeight(self.rootView.bounds);
+        center.x = MIN(MAX(center.x, halfWidth + 8.0), width - halfWidth - 8.0);
+        center.y = MIN(MAX(center.y, halfHeight + 8.0), height - halfHeight - 8.0);
+        self.panel.center = center;
+        self.panelCenterXRatio = width > 0 ? center.x / width : 0.5;
+        self.panelCenterYRatio = height > 0 ? center.y / height : 0.5;
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        [self saveLayoutPreferences];
+    }
+}
+
+- (void)handleLauncherPan:(UIPanGestureRecognizer *)gesture {
+    if (!self.launcherButton || !self.rootView) return;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        self.dragStartLauncherCenter = self.launcherButton.center;
+    } else if (gesture.state == UIGestureRecognizerStateChanged) {
+        CGPoint translation = [gesture translationInView:self.rootView];
+        CGPoint center = CGPointMake(self.dragStartLauncherCenter.x + translation.x,
+                                     self.dragStartLauncherCenter.y + translation.y);
+        CGFloat halfSize = CGRectGetWidth(self.launcherButton.bounds) * 0.5;
+        CGFloat width = CGRectGetWidth(self.rootView.bounds);
+        CGFloat height = CGRectGetHeight(self.rootView.bounds);
+        center.x = MIN(MAX(center.x, halfSize + 5.0), width - halfSize - 5.0);
+        center.y = MIN(MAX(center.y, halfSize + 8.0), height - halfSize - 8.0);
+        self.launcherButton.center = center;
+        self.launcherCenterXRatio = width > 0 ? center.x / width : 0.075;
+        self.launcherCenterYRatio = height > 0 ? center.y / height : 0.5;
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        [self saveLayoutPreferences];
+    }
+}
+
+- (void)adjustBrowserSizeBy:(CGFloat)delta {
+    self.sizeScale = MIN(1.20, MAX(0.55, self.sizeScale + delta));
+    [self saveLayoutPreferences];
+    [UIView animateWithDuration:0.18 animations:^{
+        [self.rootView setNeedsLayout];
+        [self.rootView layoutIfNeeded];
+    }];
+}
+
+- (void)decreaseBrowserSize {
+    [self adjustBrowserSizeBy:-0.10];
+}
+
+- (void)increaseBrowserSize {
+    [self adjustBrowserSizeBy:0.10];
+}
+
+- (void)resetFloatingLayout {
+    self.sizeScale = 1.0;
+    self.panelCenterXRatio = 0.50;
+    self.panelCenterYRatio = 0.42;
+    self.launcherCenterXRatio = 0.075;
+    self.launcherCenterYRatio = 0.50;
+    self.isMini = NO;
+    [self.pipButton setTitle:@"PiP nhỏ" forState:UIControlStateNormal];
+    [self saveLayoutPreferences];
+    [self.rootView setNeedsLayout];
+    [self.rootView layoutIfNeeded];
+    [self showToast:@"Đã đặt lại kích thước và vị trí"];
+}
+
 #pragma mark Browser controls
 
 - (void)showBrowser {
     self.panel.hidden = NO;
     self.launcherButton.hidden = YES;
     self.isMini = NO;
+    [self.pipButton setTitle:@"PiP nhỏ" forState:UIControlStateNormal];
     [self.rootView setNeedsLayout];
 }
 
@@ -457,6 +604,7 @@ static NSString *FBTrim(NSString *value) {
     [self.addressField resignFirstResponder];
     self.panel.hidden = YES;
     self.launcherButton.hidden = NO;
+    [self.launcherButton setTitle:@"WEB" forState:UIControlStateNormal];
 }
 
 - (void)toggleMiniMode {
@@ -539,6 +687,9 @@ static NSString *FBTrim(NSString *value) {
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Dấu trang đã lưu" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         [self showBookmarks];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Đặt lại vị trí và kích thước" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self resetFloatingLayout];
     }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Xóa dữ liệu trang web" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
         [self clearWebsiteData];

@@ -1,43 +1,47 @@
-# FloatingBrowser Universal — build bằng iPhone, không cần máy tính
+# FloatingBrowser Universal v1.2.0
 
-## Mục tiêu
+FloatingBrowser là lớp trình duyệt nổi dùng `WKWebView`, được biên dịch thành một thư viện iOS `.dylib` để tích hợp vào IPA tương thích.
 
-Tạo `FloatingBrowser.dylib` để dùng lại khi inject vào các IPA tương thích khác nhau. Mã nguồn hiện có runtime guard bỏ qua app extension và một số tiến trình hệ thống. Đây là thư viện được biên dịch một lần, sau đó có thể chọn lại trong Feather cho từng IPA; không có nghĩa bảo đảm chạy trên mọi ứng dụng.
+## Tính năng
 
-## Không cần cài a-Shell
+- Cửa sổ trình duyệt có viền vàng, thanh công cụ cuộn ngang và WKWebView tải website thật.
+- Tự thích ứng với kích thước màn hình dọc/ngang của iPhone.
+- Kéo cửa sổ bằng tay nắm nhỏ ở giữa mép trên của khung.
+- Hai nút `−` và `＋` trên thanh công cụ để thu nhỏ/phóng to theo nấc 10% (giới hạn 55%–120%).
+- Nút `PiP nhỏ` chuyển nhanh sang kích thước nhỏ; nhấn `Phóng` để trở lại.
+- Nhấn `✕` để ẩn khung; nút nổi `WEB` xuất hiện. Nhấn `WEB` để mở lại.
+- Nút `WEB` cũng có thể kéo đến vị trí khác khi khung đang ẩn.
+- Vị trí, kích thước và vị trí nút WEB được lưu riêng trong từng ứng dụng.
+- Menu có lệnh đặt lại vị trí và kích thước.
 
-Project đã có GitHub Actions workflow tại `.github/workflows/build.yml`. GitHub sẽ dùng máy chủ macOS trên cloud để chạy Theos và tạo artifact. Anh thao tác bằng Safari trên iPhone.
+## Điều khiển
 
-## Các bước trên iPhone
+| Thao tác | Cách dùng |
+|---|---|
+| Di chuyển khung | Kéo tay nắm nhỏ ở chính giữa mép trên |
+| Thu nhỏ/phóng to | Nhấn `−` hoặc `＋`; thanh công cụ có thể cuộn ngang |
+| Chế độ nhỏ | Nhấn `PiP nhỏ`; nhấn `Phóng` để trở lại |
+| Ẩn trình duyệt | Nhấn `✕`; nút `WEB` nổi sẽ xuất hiện |
+| Mở lại | Nhấn nút `WEB` |
+| Di chuyển nút WEB | Giữ và kéo nút WEB khi khung đang ẩn |
+| Khôi phục bố cục | Menu → Đặt lại vị trí và kích thước |
 
-1. Mở https://github.com và đăng nhập/tạo tài khoản.
-2. Tạo repository mới, nên chọn **Private**.
-3. Giải nén ZIP này trong ứng dụng Tệp (Files) của iPhone.
-4. Trên repository, dùng **Add file → Upload files** và tải các file nguồn ở thư mục gốc project lên (Tweak.xm, Makefile, control, FloatingBrowser.plist, Makefile.deb, README_VI.md, BUILD_STATUS.txt). Không cần tải thư mục project lồng thêm một tầng.
-5. Tạo workflow: chọn **Add file → Create new file**, đặt tên file chính xác là `.github/workflows/build.yml`. Mở `BUILD_WORKFLOW_COPY.txt` trong Files, sao chép toàn bộ nội dung, dán vào file mới trên GitHub rồi **Commit changes**. (GitHub sẽ tự tạo các thư mục `.github/workflows`.)
-6. Mở tab **Actions** của repository. Chọn workflow **Build FloatingBrowser dylib**. Nếu workflow chưa hiện, tải lại trang sau khi commit.
-7. Chọn **Run workflow → Run workflow**. Mở lần chạy mới nhất và đợi đến khi trạng thái hoàn tất.
-8. Trong trang chạy workflow, mở **Artifacts**, tải `FloatingBrowser-dylib.zip`, rồi giải nén trong Files. Bên trong phải có `FloatingBrowser.dylib`.
-9. Mở Feather, import IPA đích và trong phần chỉnh sửa/tweak injection, thêm `FloatingBrowser.dylib`; sau đó ký lại bằng certificate của anh và cài bản IPA đã xử lý.
+## Build trên GitHub Actions
 
-## Quan trọng về bảo mật
+1. Đưa các file trong project lên repository GitHub của anh.
+2. Giữ workflow tại `.github/workflows/build.yml`.
+3. Mở tab **Actions**; workflow tự chạy sau mỗi commit vào `main`, hoặc chạy thủ công bằng `Run workflow`.
+4. Tải artifact `FloatingBrowser-dylib` và giải nén để lấy `FloatingBrowser.dylib`.
 
-- Chỉ đưa **mã nguồn** vào GitHub. Không tải `.p12`, `.mobileprovision`, mật khẩu chứng chỉ, IPA riêng tư hoặc dữ liệu cá nhân lên repository hay GitHub Actions.
-- Repository Private được khuyến nghị để giữ source riêng tư.
-- Workflow chỉ biên dịch dylib; không ký IPA và không tự inject vào ứng dụng.
-- Feather có hỗ trợ inject `.dylib`/`.deb` bằng Ellekit trên iOS 16+ theo tài liệu dự án; cần certificate pair hợp lệ.
+Workflow kiểm tra file đầu ra là Mach-O dynamic library, loại trừ file debug `.dSYM`, rồi mới upload artifact.
 
-## Giới hạn tương thích
+## Tích hợp IPA
 
-- Cấu hình biên dịch đang đặt `arm64 arm64e` và deployment target iOS 14.0. Build thành công không đồng nghĩa mọi IPA sẽ chạy được.
-- Một số ứng dụng/game có thể xung đột với overlay, giới hạn WebKit, có cấu trúc app đặc biệt hoặc tự bảo vệ tiến trình.
-- Hãy thử trên một IPA thử nghiệm/ứng dụng không quan trọng trước. Không dùng bản inject trên ứng dụng chứa dữ liệu quan trọng cho đến khi đã kiểm tra.
-- Chưa có xác nhận runtime trên iPhone 12 Pro Max iOS 26.5. Cần kiểm tra log nếu app crash hoặc dylib không được nạp.
+Dylib được thiết kế để dùng lại trong nhiều IPA; không có nghĩa mọi ứng dụng đều tương thích tuyệt đối. Cần thử từng IPA, ký lại bằng chứng chỉ phù hợp và kiểm tra app khởi chạy ổn định. Không inject vào app extension.
 
-## Nếu GitHub báo build failed
+## Lưu ý
 
-Mở lần chạy đỏ trong Actions → mở bước lỗi → chụp màn hình phần log lỗi gửi lại. Đừng gửi certificate, private key hoặc mật khẩu.
-
-## Trạng thái hiện tại
-
-Đây là source project có workflow build cloud. Chưa có binary `.dylib` được biên dịch và chưa thử thực tế trên thiết bị.
+- Đây là mã nguồn; binary phải được build từ GitHub Actions.
+- Chưa có kiểm thử runtime trên thiết bị thật cho mọi ứng dụng.
+- Nút `QC` chỉ áp dụng bộ lọc CSS cơ bản, không phải trình chặn quảng cáo toàn diện.
+- Các thiết lập bố cục được lưu theo sandbox của từng ứng dụng đích.
