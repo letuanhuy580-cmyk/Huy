@@ -1,11 +1,39 @@
-FloatingBrowser Universal 1.1.1
-STATUS: SOURCE + CLOUD BUILD WORKFLOW; NOT YET COMPILED OR DEVICE-TESTED
 
-- Default Makefile builds a plain dynamic library named FloatingBrowser.
-- Target architectures: arm64 and arm64e.
-- GitHub Actions workflow: .github/workflows/build.yml
-- Workflow uses a macOS cloud runner and Theos action; it uploads FloatingBrowser.dylib as an artifact.
-- Optional Makefile.deb is separate and is not used for non-jailbreak IPA injection.
-- FloatingBrowser.plist is only a tweak-loader bundle-filter template for jailbreak package use.
-- Do not upload signing certificates/private keys to GitHub.
-- Successful compilation does not guarantee compatibility with every IPA or runtime on iOS 26.5.
+name: Build FloatingBrowser dylib
+
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+
+      - name: Build dylib
+        run: |
+          set -e
+          make clean
+          make
+          mkdir -p dist
+          find . -name FloatingBrowser.dylib -type f -exec cp {} dist/ \;
+          test -s dist/FloatingBrowser.dylib
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatingBrowser-dylib
+          path: dist/FloatingBrowser.dylib
+          if-no-files-found: error
+          retention-days: 14
