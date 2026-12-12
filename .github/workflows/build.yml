@@ -21,16 +21,41 @@ jobs:
       - name: Setup Theos
         uses: Randomblock1/theos-action@v1
 
-      - name: Build dylib
+      - name: Build and verify dylib
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
           make clean
-          make
-          mkdir -p dist
-          find . -name FloatingBrowser.dylib -type f -exec cp {} dist/ \;
-          test -s dist/FloatingBrowser.dylib
+          make FINALPACKAGE=1
 
-      - name: Upload dylib
+          mkdir -p dist
+          candidate=""
+
+          while IFS= read -r path; do
+            case "$path" in
+              *.dSYM/*) continue ;;
+            esac
+
+            if /usr/bin/otool -hv "$path" 2>/dev/null | grep 'DYLIB' >/dev/null; then
+              candidate="$path"
+              break
+            fi
+          done < <(find . -type f -name 'FloatingBrowser.dylib' -print)
+
+          if [ -z "$candidate" ]; then
+            echo "ERROR: No loadable FloatingBrowser.dylib was found."
+            echo "All matching files found:"
+            find . -type f -name 'FloatingBrowser.dylib' -print || true
+            exit 1
+          fi
+
+          cp "$candidate" dist/FloatingBrowser.dylib
+          echo "Selected binary: $candidate"
+          file dist/FloatingBrowser.dylib
+          /usr/bin/otool -hv dist/FloatingBrowser.dylib
+          /usr/bin/lipo -info dist/FloatingBrowser.dylib
+
+      - name: Upload verified dylib
         uses: actions/upload-artifact@v4
         with:
           name: FloatingBrowser-dylib
