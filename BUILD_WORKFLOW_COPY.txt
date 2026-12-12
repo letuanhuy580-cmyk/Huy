@@ -1,0 +1,38 @@
+name: Build FloatingBrowser dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Theos and iOS SDKs
+        uses: Randomblock1/theos-action@v1
+
+      - name: Compile FloatingBrowser.dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+          make clean || true
+          make
+          mkdir -p dist
+          find . -type f -name 'FloatingBrowser.dylib' -print -exec cp {} dist/FloatingBrowser.dylib \;
+          test -s dist/FloatingBrowser.dylib
+          file dist/FloatingBrowser.dylib
+
+      - name: Upload compiled dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatingBrowser-dylib
+          path: dist/FloatingBrowser.dylib
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,9 @@
+Package: com.kyo.floatingbrowser
+Name: FloatingBrowser
+Version: 1.1.0
+Architecture: iphoneos-arm64
+Description: Reusable in-app floating WKWebView browser overlay for direct IPA injection.
+Maintainer: Kyo
+Author: Kyo
+Section: Tweaks
+Depends: mobilesubstrate

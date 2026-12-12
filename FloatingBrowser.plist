@@ -1,0 +1,9 @@
+{
+    Filter = {
+        /* Jailbreak / tweak-loader only: replace this exact Bundle ID per target app.
+           For direct IPA injection, this filter is not consulted by the host app. */
+        Bundles = (
+            "com.example.replace.with.target"
+        );
+    };
+}
