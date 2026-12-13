@@ -49,7 +49,7 @@ static NSString *FBTrim(NSString *value) {
 @property (nonatomic, strong) UIView *bottomBar;
 @property (nonatomic, strong) UIStackView *bottomBarStack;
 @property (nonatomic, strong) UIButton *tabCountButton;
-@property (nonatomic, strong) UIButton *newTabButton;
+@property (nonatomic, strong) UIButton *addTabButton;
 @property (nonatomic, strong) UIView *tabsOverlayView;
 @property (nonatomic, strong) NSMutableArray<WKWebView *> *tabWebViews;
 @property (nonatomic, assign) NSUInteger activeTabIndex;
@@ -337,7 +337,7 @@ static NSString *FBTrim(NSString *value) {
     self.bottomBarStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.bottomBar addSubview:self.bottomBarStack];
 
-    self.newTabButton = [self buttonWithTitle:@"＋" width:38 background:FBColor(43, 47, 57, 255) action:@selector(createNewTabFromButton)];
+    self.addTabButton = [self buttonWithTitle:@"＋" width:38 background:FBColor(43, 47, 57, 255) action:@selector(createNewTabFromButton)];
     self.tabCountButton = [self buttonWithTitle:@"▢ 1" width:58 background:FBColor(43, 47, 57, 255) action:@selector(showTabOverview)];
     [self.bottomBarStack addArrangedSubview:self.backButton];
     [self.bottomBarStack addArrangedSubview:self.forwardButton];
@@ -345,7 +345,7 @@ static NSString *FBTrim(NSString *value) {
     [bottomSpacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [bottomSpacer setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [self.bottomBarStack addArrangedSubview:bottomSpacer];
-    [self.bottomBarStack addArrangedSubview:self.newTabButton];
+    [self.bottomBarStack addArrangedSubview:self.addTabButton];
     [self.bottomBarStack addArrangedSubview:self.tabCountButton];
 
     [NSLayoutConstraint activateConstraints:@[
