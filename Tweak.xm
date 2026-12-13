@@ -46,6 +46,13 @@ static NSString *FBTrim(NSString *value) {
 @property (nonatomic, strong) UIView *dragHandleView;
 @property (nonatomic, strong) UIButton *smallerButton;
 @property (nonatomic, strong) UIButton *largerButton;
+@property (nonatomic, strong) UIView *bottomBar;
+@property (nonatomic, strong) UIStackView *bottomBarStack;
+@property (nonatomic, strong) UIButton *tabCountButton;
+@property (nonatomic, strong) UIButton *newTabButton;
+@property (nonatomic, strong) UIView *tabsOverlayView;
+@property (nonatomic, strong) NSMutableArray<WKWebView *> *tabWebViews;
+@property (nonatomic, assign) NSUInteger activeTabIndex;
 @property (nonatomic, assign) BOOL isMini;
 @property (nonatomic, assign) BOOL isMuted;
 @property (nonatomic, assign) BOOL blocksAds;
@@ -57,6 +64,14 @@ static NSString *FBTrim(NSString *value) {
 @property (nonatomic, assign) CGFloat launcherCenterYRatio;
 @property (nonatomic, assign) CGPoint dragStartPanelCenter;
 @property (nonatomic, assign) CGPoint dragStartLauncherCenter;
+
+- (WKWebView *)createNewTabWithURL:(NSString *)urlString makeActive:(BOOL)makeActive;
+- (void)createNewTabFromButton;
+- (void)showTabOverview;
+- (void)hideTabOverview;
+- (void)activateTabAtIndex:(NSUInteger)index;
+- (void)closeTabAtIndex:(NSUInteger)index;
+- (void)updateTabCountButton;
 @end
 
 @implementation FBOverlayRootView
@@ -80,8 +95,8 @@ static NSString *FBTrim(NSString *value) {
     BOOL landscape = width > height;
     CGFloat maxWidth = MAX(1.0, width - 16.0);
     CGFloat maxHeight = MAX(1.0, height - 16.0);
-    CGFloat baseWidth = MIN(width * (landscape ? 0.86 : 0.94), 1420.0);
-    CGFloat baseHeight = MIN(height * (landscape ? 0.74 : 0.78), 980.0);
+    CGFloat baseWidth = MIN(width * (landscape ? 0.82 : 0.88), 1420.0);
+    CGFloat baseHeight = MIN(height * (landscape ? 0.68 : 0.60), 980.0);
     CGFloat miniFactor = self.manager.isMini ? 0.62 : 1.0;
     CGFloat scale = self.manager.sizeScale * miniFactor;
     CGFloat minWidth = MIN(280.0, maxWidth);
@@ -130,6 +145,8 @@ static NSString *FBTrim(NSString *value) {
         _isMuted = NO;
         _blocksAds = NO;
         _isMini = NO;
+        _tabWebViews = [NSMutableArray array];
+        _activeTabIndex = 0;
 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         id savedScale = [defaults objectForKey:@"FBBrowserSizeScale"];
@@ -139,7 +156,7 @@ static NSString *FBTrim(NSString *value) {
         id launcherX = [defaults objectForKey:@"FBBrowserLauncherCenterX"];
         id launcherY = [defaults objectForKey:@"FBBrowserLauncherCenterY"];
         _panelCenterXRatio = panelX ? MIN(0.95, MAX(0.05, [panelX doubleValue])) : 0.50;
-        _panelCenterYRatio = panelY ? MIN(0.95, MAX(0.05, [panelY doubleValue])) : 0.42;
+        _panelCenterYRatio = panelY ? MIN(0.95, MAX(0.05, [panelY doubleValue])) : 0.50;
         _launcherCenterXRatio = launcherX ? MIN(0.95, MAX(0.05, [launcherX doubleValue])) : 0.075;
         _launcherCenterYRatio = launcherY ? MIN(0.95, MAX(0.05, [launcherY doubleValue])) : 0.50;
     }
@@ -221,10 +238,10 @@ static NSString *FBTrim(NSString *value) {
     [window addSubview:root];
 
     self.panel = [[UIView alloc] initWithFrame:CGRectZero];
-    self.panel.backgroundColor = FBColor(28, 29, 34, 255);
+    self.panel.backgroundColor = FBColor(20, 22, 29, 255);
     self.panel.layer.cornerRadius = 24.0;
-    self.panel.layer.borderWidth = 2.0;
-    self.panel.layer.borderColor = FBColor(238, 188, 66, 255).CGColor;
+    self.panel.layer.borderWidth = 1.4;
+    self.panel.layer.borderColor = FBColor(180, 195, 218, 225).CGColor;
     self.panel.layer.shadowColor = UIColor.blackColor.CGColor;
     self.panel.layer.shadowOpacity = 0.30;
     self.panel.layer.shadowRadius = 18.0;
@@ -247,7 +264,7 @@ static NSString *FBTrim(NSString *value) {
     [self.dragHandleView addGestureRecognizer:panelPan];
 
     self.toolbarScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
-    self.toolbarScroll.backgroundColor = FBColor(31, 33, 39, 255);
+    self.toolbarScroll.backgroundColor = FBColor(35, 39, 49, 250);
     self.toolbarScroll.showsHorizontalScrollIndicator = NO;
     self.toolbarScroll.alwaysBounceHorizontal = YES;
     self.toolbarScroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -261,16 +278,16 @@ static NSString *FBTrim(NSString *value) {
     self.toolbarStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.toolbarScroll addSubview:self.toolbarStack];
 
-    self.backButton = [self buttonWithTitle:@"‹" width:38 background:FBColor(49, 53, 64, 255) action:@selector(goBack)];
-    self.forwardButton = [self buttonWithTitle:@"›" width:38 background:FBColor(49, 53, 64, 255) action:@selector(goForward)];
-    self.reloadButton = [self buttonWithTitle:@"↻" width:42 background:FBColor(49, 53, 64, 255) action:@selector(reloadPage)];
+    self.backButton = [self buttonWithTitle:@"‹" width:38 background:FBColor(43, 47, 57, 255) action:@selector(goBack)];
+    self.forwardButton = [self buttonWithTitle:@"›" width:38 background:FBColor(43, 47, 57, 255) action:@selector(goForward)];
+    self.reloadButton = [self buttonWithTitle:@"↻" width:38 background:FBColor(43, 47, 57, 255) action:@selector(reloadPage)];
     self.addressField = [[UITextField alloc] initWithFrame:CGRectZero];
-    self.addressField.backgroundColor = FBColor(15, 17, 22, 255);
+    self.addressField.backgroundColor = FBColor(18, 20, 26, 255);
     self.addressField.textColor = FBColor(245, 247, 250, 255);
     self.addressField.tintColor = FBColor(95, 178, 255, 255);
-    self.addressField.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
+    self.addressField.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
     self.addressField.borderStyle = UITextBorderStyleNone;
-    self.addressField.layer.cornerRadius = 11.0;
+    self.addressField.layer.cornerRadius = 15.0;
     self.addressField.clipsToBounds = YES;
     self.addressField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)];
     self.addressField.leftViewMode = UITextFieldViewModeAlways;
@@ -281,25 +298,24 @@ static NSString *FBTrim(NSString *value) {
     self.addressField.keyboardType = UIKeyboardTypeURL;
     self.addressField.returnKeyType = UIReturnKeyGo;
     self.addressField.delegate = self;
-    [self.addressField.widthAnchor constraintEqualToConstant:260.0].active = YES;
-    [self.addressField.heightAnchor constraintEqualToConstant:42.0].active = YES;
-    self.goButton = [self buttonWithTitle:@"Đi" width:42 background:FBColor(38, 91, 160, 255) action:@selector(openAddress)];
-    self.bookmarkButton = [self buttonWithTitle:@"★" width:40 background:FBColor(69, 58, 35, 255) action:@selector(toggleBookmark)];
+    [self.addressField.widthAnchor constraintEqualToConstant:168.0].active = YES;
+    [self.addressField.heightAnchor constraintEqualToConstant:38.0].active = YES;
+    self.goButton = [self buttonWithTitle:@"Đi" width:38 background:FBColor(38, 91, 160, 255) action:@selector(openAddress)];
+    self.bookmarkButton = [self buttonWithTitle:@"☆" width:36 background:FBColor(43, 47, 57, 255) action:@selector(toggleBookmark)];
     self.hideButton = [self buttonWithTitle:@"Ẩn phím" width:70 background:FBColor(54, 58, 68, 255) action:@selector(hideKeyboard)];
     self.soundButton = [self buttonWithTitle:@"Âm: Web" width:72 background:FBColor(35, 77, 66, 255) action:@selector(toggleMute)];
     self.blockButton = [self buttonWithTitle:@"QC" width:42 background:FBColor(35, 77, 66, 255) action:@selector(toggleAdBlock)];
     self.pipButton = [self buttonWithTitle:@"PiP nhỏ" width:62 background:FBColor(26, 119, 78, 255) action:@selector(toggleMiniMode)];
     self.smallerButton = [self buttonWithTitle:@"−" width:36 background:FBColor(64, 69, 80, 255) action:@selector(decreaseBrowserSize)];
     self.largerButton = [self buttonWithTitle:@"＋" width:36 background:FBColor(64, 69, 80, 255) action:@selector(increaseBrowserSize)];
-    self.menuButton = [self buttonWithTitle:@"Menu" width:54 background:FBColor(54, 58, 68, 255) action:@selector(showMenu)];
-    self.closeButton = [self buttonWithTitle:@"✕" width:42 background:FBColor(148, 39, 47, 255) action:@selector(hideBrowser)];
+    self.menuButton = [self buttonWithTitle:@"•••" width:40 background:FBColor(43, 47, 57, 255) action:@selector(showMenu)];
+    self.closeButton = [self buttonWithTitle:@"×" width:38 background:FBColor(127, 43, 51, 255) action:@selector(hideBrowser)];
 
     NSArray<UIView *> *items = @[
-        self.backButton, self.forwardButton, self.reloadButton, self.addressField,
-        self.goButton, self.bookmarkButton, self.hideButton, self.soundButton,
-        self.blockButton, self.pipButton, self.smallerButton, self.largerButton,
+        self.reloadButton, self.addressField, self.bookmarkButton,
         self.menuButton, self.closeButton
     ];
+    self.toolbarStack.spacing = 5.0;
     for (UIView *item in items) [self.toolbarStack addArrangedSubview:item];
 
     self.progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
@@ -308,17 +324,29 @@ static NSString *FBTrim(NSString *value) {
     self.progressView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.panel addSubview:self.progressView];
 
-    WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
-    configuration.allowsInlineMediaPlayback = YES;
-    configuration.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
-    self.webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
-    self.webView.navigationDelegate = self;
-    self.webView.UIDelegate = self;
-    self.webView.allowsBackForwardNavigationGestures = YES;
-    self.webView.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    self.webView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.panel addSubview:self.webView];
-    [self.webView addObserver:self forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:NULL];
+    self.bottomBar = [[UIView alloc] initWithFrame:CGRectZero];
+    self.bottomBar.backgroundColor = FBColor(24, 26, 33, 250);
+    self.bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.panel addSubview:self.bottomBar];
+
+    self.bottomBarStack = [[UIStackView alloc] initWithFrame:CGRectZero];
+    self.bottomBarStack.axis = UILayoutConstraintAxisHorizontal;
+    self.bottomBarStack.alignment = UIStackViewAlignmentCenter;
+    self.bottomBarStack.distribution = UIStackViewDistributionFill;
+    self.bottomBarStack.spacing = 8.0;
+    self.bottomBarStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.bottomBar addSubview:self.bottomBarStack];
+
+    self.newTabButton = [self buttonWithTitle:@"＋" width:38 background:FBColor(43, 47, 57, 255) action:@selector(createNewTabFromButton)];
+    self.tabCountButton = [self buttonWithTitle:@"▢ 1" width:58 background:FBColor(43, 47, 57, 255) action:@selector(showTabOverview)];
+    [self.bottomBarStack addArrangedSubview:self.backButton];
+    [self.bottomBarStack addArrangedSubview:self.forwardButton];
+    UIView *bottomSpacer = [[UIView alloc] initWithFrame:CGRectZero];
+    [bottomSpacer setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [bottomSpacer setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [self.bottomBarStack addArrangedSubview:bottomSpacer];
+    [self.bottomBarStack addArrangedSubview:self.newTabButton];
+    [self.bottomBarStack addArrangedSubview:self.tabCountButton];
 
     [NSLayoutConstraint activateConstraints:@[
         [self.dragHandleView.topAnchor constraintEqualToAnchor:self.panel.topAnchor],
@@ -346,10 +374,14 @@ static NSString *FBTrim(NSString *value) {
         [self.progressView.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
         [self.progressView.heightAnchor constraintEqualToConstant:2.0],
 
-        [self.webView.topAnchor constraintEqualToAnchor:self.progressView.bottomAnchor],
-        [self.webView.leadingAnchor constraintEqualToAnchor:self.panel.leadingAnchor],
-        [self.webView.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
-        [self.webView.bottomAnchor constraintEqualToAnchor:self.panel.bottomAnchor]
+        [self.bottomBar.leadingAnchor constraintEqualToAnchor:self.panel.leadingAnchor],
+        [self.bottomBar.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
+        [self.bottomBar.bottomAnchor constraintEqualToAnchor:self.panel.bottomAnchor],
+        [self.bottomBar.heightAnchor constraintEqualToConstant:48.0],
+        [self.bottomBarStack.leadingAnchor constraintEqualToAnchor:self.bottomBar.leadingAnchor constant:10.0],
+        [self.bottomBarStack.trailingAnchor constraintEqualToAnchor:self.bottomBar.trailingAnchor constant:-10.0],
+        [self.bottomBarStack.centerYAnchor constraintEqualToAnchor:self.bottomBar.centerYAnchor],
+        [self.bottomBarStack.heightAnchor constraintEqualToConstant:42.0]
     ]];
 
     self.launcherButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -359,7 +391,7 @@ static NSString *FBTrim(NSString *value) {
     self.launcherButton.backgroundColor = FBColor(30, 111, 168, 245);
     self.launcherButton.layer.cornerRadius = 27.0;
     self.launcherButton.layer.borderWidth = 1.5;
-    self.launcherButton.layer.borderColor = FBColor(238, 188, 66, 255).CGColor;
+    self.launcherButton.layer.borderColor = FBColor(161, 187, 224, 235).CGColor;
     self.launcherButton.layer.shadowColor = UIColor.blackColor.CGColor;
     self.launcherButton.layer.shadowOpacity = 0.28;
     self.launcherButton.layer.shadowRadius = 8.0;
@@ -376,25 +408,255 @@ static NSString *FBTrim(NSString *value) {
     self.isInstalling = NO;
     [root setNeedsLayout];
     [root layoutIfNeeded];
-    [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.google.com"]]];
+    [self createNewTabWithURL:@"https://www.google.com" makeActive:YES];
+    [self updateTabCountButton];
     self.panel.hidden = NO;
 }
 
 - (void)dealloc {
-    @try {
-        [self.webView removeObserver:self forKeyPath:@"estimatedProgress"];
-    } @catch (__unused NSException *exception) {
+    for (WKWebView *tabWebView in self.tabWebViews) {
+        @try {
+            [tabWebView removeObserver:self forKeyPath:@"estimatedProgress"];
+        } @catch (__unused NSException *exception) {
+        }
     }
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context {
-    if (object == self.webView && [keyPath isEqualToString:@"estimatedProgress"]) {
-        CGFloat progress = self.webView.estimatedProgress;
-        self.progressView.progress = progress;
-        self.progressView.hidden = progress >= 1.0;
+    if ([object isKindOfClass:[WKWebView class]] && [keyPath isEqualToString:@"estimatedProgress"]) {
+        if (object == self.webView) {
+            CGFloat progress = self.webView.estimatedProgress;
+            self.progressView.progress = progress;
+            self.progressView.hidden = progress >= 1.0;
+        }
         return;
     }
     [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+#pragma mark Tab management
+
+- (WKWebView *)createNewTabWithURL:(NSString *)urlString makeActive:(BOOL)makeActive {
+    if (!self.tabWebViews) self.tabWebViews = [NSMutableArray array];
+
+    WKWebViewConfiguration *configuration = [[WKWebViewConfiguration alloc] init];
+    configuration.websiteDataStore = WKWebsiteDataStore.defaultDataStore;
+    configuration.allowsInlineMediaPlayback = YES;
+    configuration.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+
+    WKWebView *newWebView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:configuration];
+    newWebView.navigationDelegate = self;
+    newWebView.UIDelegate = self;
+    newWebView.allowsBackForwardNavigationGestures = YES;
+    newWebView.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    newWebView.translatesAutoresizingMaskIntoConstraints = NO;
+    newWebView.hidden = YES;
+    [self.panel insertSubview:newWebView belowSubview:self.bottomBar];
+    [NSLayoutConstraint activateConstraints:@[
+        [newWebView.topAnchor constraintEqualToAnchor:self.progressView.bottomAnchor],
+        [newWebView.leadingAnchor constraintEqualToAnchor:self.panel.leadingAnchor],
+        [newWebView.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
+        [newWebView.bottomAnchor constraintEqualToAnchor:self.bottomBar.topAnchor]
+    ]];
+    [self.tabWebViews addObject:newWebView];
+    NSUInteger index = self.tabWebViews.count - 1;
+    if (makeActive) {
+        self.webView.hidden = YES;
+        self.activeTabIndex = index;
+        self.webView = newWebView;
+        newWebView.hidden = NO;
+    }
+    [newWebView addObserver:self forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:NULL];
+    if (makeActive) {
+        NSURL *url = [NSURL URLWithString:(urlString.length ? urlString : @"https://www.google.com")];
+        if (url) [newWebView loadRequest:[NSURLRequest requestWithURL:url]];
+        self.addressField.text = url.absoluteString ?: @"https://www.google.com";
+        [self updateNavigationButtons];
+        [self updateTabCountButton];
+    }
+    return newWebView;
+}
+
+- (void)createNewTabFromButton {
+    [self createNewTabWithURL:@"https://www.google.com" makeActive:YES];
+    [self hideTabOverview];
+}
+
+- (void)activateTabAtIndex:(NSUInteger)index {
+    if (index >= self.tabWebViews.count) return;
+    if (self.webView && self.webView != self.tabWebViews[index]) self.webView.hidden = YES;
+    self.activeTabIndex = index;
+    self.webView = self.tabWebViews[index];
+    self.webView.hidden = NO;
+    self.addressField.text = self.webView.URL.absoluteString ?: @"about:blank";
+    self.progressView.progress = self.webView.estimatedProgress;
+    self.progressView.hidden = self.webView.estimatedProgress >= 1.0;
+    [self updateNavigationButtons];
+    [self updateTabCountButton];
+}
+
+- (void)closeTabAtIndex:(NSUInteger)index {
+    if (index >= self.tabWebViews.count) return;
+    if (self.tabWebViews.count == 1) {
+        WKWebView *onlyWebView = self.tabWebViews.firstObject;
+        [onlyWebView stopLoading];
+        [onlyWebView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://www.google.com"]]];
+        self.addressField.text = @"https://www.google.com";
+        [self hideTabOverview];
+        [self updateTabCountButton];
+        return;
+    }
+
+    WKWebView *closingWebView = self.tabWebViews[index];
+    BOOL closingActive = (closingWebView == self.webView);
+    @try {
+        [closingWebView removeObserver:self forKeyPath:@"estimatedProgress"];
+    } @catch (__unused NSException *exception) {
+    }
+    [closingWebView stopLoading];
+    [closingWebView removeFromSuperview];
+    [self.tabWebViews removeObjectAtIndex:index];
+
+    if (closingActive) {
+        NSUInteger nextIndex = (index > 0) ? index - 1 : 0;
+        self.webView = nil;
+        [self activateTabAtIndex:nextIndex];
+    } else if (index < self.activeTabIndex) {
+        self.activeTabIndex -= 1;
+    }
+    [self updateTabCountButton];
+    [self hideTabOverview];
+    [self showTabOverview];
+}
+
+- (void)updateTabCountButton {
+    if (!self.tabCountButton) return;
+    [self.tabCountButton setTitle:[NSString stringWithFormat:@"▢ %lu", (unsigned long)MAX(1, self.tabWebViews.count)] forState:UIControlStateNormal];
+}
+
+- (void)hideTabOverview {
+    [self.tabsOverlayView removeFromSuperview];
+    self.tabsOverlayView = nil;
+}
+
+- (void)selectTabFromButton:(UIButton *)button {
+    [self activateTabAtIndex:(NSUInteger)button.tag];
+    [self hideTabOverview];
+}
+
+- (void)closeTabFromButton:(UIButton *)button {
+    [self closeTabAtIndex:(NSUInteger)button.tag];
+}
+
+- (void)showTabOverview {
+    if (!self.panel || self.tabsOverlayView) return;
+
+    UIView *overlay = [[UIView alloc] initWithFrame:CGRectZero];
+    overlay.translatesAutoresizingMaskIntoConstraints = NO;
+    overlay.backgroundColor = FBColor(17, 19, 25, 248);
+    self.tabsOverlayView = overlay;
+    [self.panel addSubview:overlay];
+
+    UILabel *heading = [[UILabel alloc] initWithFrame:CGRectZero];
+    heading.text = [NSString stringWithFormat:@"Các tab  ·  %lu", (unsigned long)self.tabWebViews.count];
+    heading.textColor = FBColor(245, 247, 250, 255);
+    heading.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    heading.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:heading];
+
+    UIButton *addButton = [self buttonWithTitle:@"＋ Tab mới" width:94 background:FBColor(31, 108, 177, 255) action:@selector(createNewTabFromButton)];
+    addButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:addButton];
+
+    UIButton *dismissButton = [self buttonWithTitle:@"×" width:34 background:FBColor(49, 53, 64, 255) action:@selector(hideTabOverview)];
+    dismissButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [overlay addSubview:dismissButton];
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    scroll.showsVerticalScrollIndicator = YES;
+    [overlay addSubview:scroll];
+
+    UIStackView *list = [[UIStackView alloc] initWithFrame:CGRectZero];
+    list.axis = UILayoutConstraintAxisVertical;
+    list.alignment = UIStackViewAlignmentFill;
+    list.distribution = UIStackViewDistributionFill;
+    list.spacing = 8.0;
+    list.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:list];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [overlay.topAnchor constraintEqualToAnchor:self.progressView.bottomAnchor],
+        [overlay.leadingAnchor constraintEqualToAnchor:self.panel.leadingAnchor],
+        [overlay.trailingAnchor constraintEqualToAnchor:self.panel.trailingAnchor],
+        [overlay.bottomAnchor constraintEqualToAnchor:self.bottomBar.topAnchor],
+        [heading.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:14.0],
+        [heading.centerYAnchor constraintEqualToAnchor:addButton.centerYAnchor],
+        [addButton.topAnchor constraintEqualToAnchor:overlay.topAnchor constant:8.0],
+        [addButton.trailingAnchor constraintEqualToAnchor:dismissButton.leadingAnchor constant:-6.0],
+        [dismissButton.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-10.0],
+        [dismissButton.centerYAnchor constraintEqualToAnchor:addButton.centerYAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:addButton.bottomAnchor constant:10.0],
+        [scroll.leadingAnchor constraintEqualToAnchor:overlay.leadingAnchor constant:10.0],
+        [scroll.trailingAnchor constraintEqualToAnchor:overlay.trailingAnchor constant:-10.0],
+        [scroll.bottomAnchor constraintEqualToAnchor:overlay.bottomAnchor constant:-10.0],
+        [list.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [list.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [list.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [list.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [list.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor]
+    ]];
+
+    for (NSUInteger index = 0; index < self.tabWebViews.count; index++) {
+        WKWebView *tab = self.tabWebViews[index];
+        UIView *card = [[UIView alloc] initWithFrame:CGRectZero];
+        card.translatesAutoresizingMaskIntoConstraints = NO;
+        card.backgroundColor = (index == self.activeTabIndex) ? FBColor(43, 59, 82, 255) : FBColor(36, 39, 47, 255);
+        card.layer.cornerRadius = 12.0;
+        card.layer.borderWidth = (index == self.activeTabIndex) ? 1.2 : 0.6;
+        card.layer.borderColor = (index == self.activeTabIndex) ? FBColor(75, 153, 240, 220).CGColor : FBColor(85, 90, 102, 160).CGColor;
+
+        NSString *title = FBTrim(tab.title);
+        if (!title.length) title = tab.URL.host.length ? tab.URL.host : [NSString stringWithFormat:@"Tab %lu", (unsigned long)(index + 1)];
+        NSString *subtitle = tab.URL.absoluteString ?: @"Trang mới";
+
+        UIButton *selectButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        selectButton.tag = (NSInteger)index;
+        selectButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        selectButton.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        selectButton.titleLabel.numberOfLines = 2;
+        selectButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [selectButton setTitleColor:FBColor(244, 246, 250, 255) forState:UIControlStateNormal];
+        [selectButton setTitle:[NSString stringWithFormat:@"%@%@\n%@", (index == self.activeTabIndex ? @"●  " : @""), title, subtitle] forState:UIControlStateNormal];
+        [selectButton addTarget:self action:@selector(selectTabFromButton:) forControlEvents:UIControlEventTouchUpInside];
+        selectButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:selectButton];
+
+        UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        closeButton.tag = (NSInteger)index;
+        [closeButton setTitle:@"×" forState:UIControlStateNormal];
+        [closeButton setTitleColor:FBColor(236, 239, 244, 255) forState:UIControlStateNormal];
+        closeButton.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightRegular];
+        closeButton.backgroundColor = FBColor(70, 74, 84, 255);
+        closeButton.layer.cornerRadius = 15.0;
+        [closeButton addTarget:self action:@selector(closeTabFromButton:) forControlEvents:UIControlEventTouchUpInside];
+        closeButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:closeButton];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [card.heightAnchor constraintEqualToConstant:62.0],
+            [selectButton.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12.0],
+            [selectButton.trailingAnchor constraintEqualToAnchor:closeButton.leadingAnchor constant:-8.0],
+            [selectButton.topAnchor constraintEqualToAnchor:card.topAnchor constant:5.0],
+            [selectButton.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-5.0],
+            [closeButton.widthAnchor constraintEqualToConstant:30.0],
+            [closeButton.heightAnchor constraintEqualToConstant:30.0],
+            [closeButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-10.0],
+            [closeButton.centerYAnchor constraintEqualToAnchor:card.centerYAnchor]
+        ]];
+        [list addArrangedSubview:card];
+    }
 }
 
 #pragma mark Navigation
@@ -461,23 +723,28 @@ static NSString *FBTrim(NSString *value) {
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    if (webView.URL.absoluteString.length) self.addressField.text = webView.URL.absoluteString;
-    [self updateNavigationButtons];
-    [self applyBrowserPreferences];
+    if (webView == self.webView) {
+        if (webView.URL.absoluteString.length) self.addressField.text = webView.URL.absoluteString;
+        [self updateNavigationButtons];
+        [self applyBrowserPreferences];
+    }
+    [self updateTabCountButton];
 }
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
-    self.progressView.hidden = NO;
-    self.progressView.progress = 0.08;
-    [self updateNavigationButtons];
+    if (webView == self.webView) {
+        self.progressView.hidden = NO;
+        self.progressView.progress = 0.08;
+        [self updateNavigationButtons];
+    }
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [self updateNavigationButtons];
+    if (webView == self.webView) [self updateNavigationButtons];
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    [self updateNavigationButtons];
+    if (webView == self.webView) [self updateNavigationButtons];
 }
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
@@ -491,8 +758,9 @@ static NSString *FBTrim(NSString *value) {
 }
 
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures {
-    if (!navigationAction.targetFrame || !navigationAction.targetFrame.isMainFrame) {
-        if (navigationAction.request.URL) [self.webView loadRequest:navigationAction.request];
+    if (navigationAction.targetFrame == nil && navigationAction.request.URL) {
+        [self createNewTabWithURL:navigationAction.request.URL.absoluteString makeActive:YES];
+        [self hideTabOverview];
     }
     return nil;
 }
@@ -602,6 +870,7 @@ static NSString *FBTrim(NSString *value) {
 
 - (void)hideBrowser {
     [self.addressField resignFirstResponder];
+    [self hideTabOverview];
     self.panel.hidden = YES;
     self.launcherButton.hidden = NO;
     [self.launcherButton setTitle:@"WEB" forState:UIControlStateNormal];
@@ -679,6 +948,33 @@ static NSString *FBTrim(NSString *value) {
 
 - (void)showMenu {
     UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Trình duyệt nổi" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Tab mới" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self createNewTabWithURL:@"https://www.google.com" makeActive:YES];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Quản lý tab (%lu)", (unsigned long)self.tabWebViews.count] style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self showTabOverview];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Đóng tab hiện tại" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        [self closeTabAtIndex:self.activeTabIndex];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:(self.isMuted ? @"Bật âm thanh web" : @"Tắt âm thanh web") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self toggleMute];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:(self.blocksAds ? @"Tắt lọc quảng cáo" : @"Bật lọc quảng cáo") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self toggleAdBlock];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:(self.isMini ? @"Phóng cửa sổ" : @"Thu nhỏ cửa sổ") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self toggleMiniMode];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Thu nhỏ giao diện" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self decreaseBrowserSize];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Phóng to giao diện" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self increaseBrowserSize];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Ẩn bàn phím" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [self hideKeyboard];
+    }]];
     [menu addAction:[UIAlertAction actionWithTitle:@"Trang chủ Google" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         [self loadAddressText:@"https://www.google.com"];
     }]];

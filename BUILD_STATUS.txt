@@ -1,7 +1,11 @@
-FloatingBrowser Universal v1.2.0
-Source update: responsive iPhone layout, draggable browser panel, adjustable scale controls, draggable WEB launcher, persistent layout preferences, reset layout menu.
+FloatingBrowser Universal v1.3.0
 
-Build target: iOS arm64 + arm64e, minimum iOS 14.0.
-Build method: GitHub Actions / Theos.
-Output: FloatingBrowser.dylib (Mach-O dynamic library), not a dSYM file.
-Runtime note: source updated but this environment does not contain an Apple iOS SDK, so a fresh device binary has not been built or runtime-tested here. Run the repository GitHub Actions workflow to produce the new artifact.
+Included source changes:
+- Compact top toolbar and bottom navigation bar.
+- Multi-tab WKWebView manager with create, switch, close, and tab overview.
+- target=_blank links open in a new tab.
+- Per-tab page state retained while the host app session remains alive.
+- Shared default WKWebsiteDataStore for cookies/site data.
+- Existing move, resize, mini mode, WEB launcher, bookmark, sound and basic CSS filter source retained.
+
+Build status: source package only. Run the included GitHub Actions workflow to compile and validate the iOS Mach-O dylib. This package has not been built or tested on a physical iPhone in this environment.
