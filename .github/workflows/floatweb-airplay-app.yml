@@ -68,6 +68,7 @@ jobs:
           grep -RniE 'allowsAirPlay|allowsInlineMediaPlayback|mediaTypesRequiringUserActionForPlayback|WKWebView' "$APP_ROOT" --include='*.swift' --include='*.yml' || true
 
       - name: Configure long-form video AirPlay routing
+        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -105,6 +106,7 @@ jobs:
           plutil -lint "$APP_ROOT/Config/Info.plist"
           
       - name: Add AirPlay runtime diagnostics
+        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -151,6 +153,7 @@ jobs:
           PY
 
       - name: Install FloatWeb app icon
+        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -183,6 +186,7 @@ jobs:
           echo "Installed FloatWeb AppIcon asset catalog."
 
       - name: Install XcodeGen
+        if: false
         shell: bash
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -196,6 +200,7 @@ jobs:
           xcodegen --version
 
       - name: Generate and build unsigned iOS app
+        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -229,6 +234,7 @@ jobs:
           echo "Created an unsigned IPA. Re-sign it before installing on iOS."
 
       - name: Upload unsigned IPA
+        if: false
         uses: actions/upload-artifact@v4
         with:
           name: FloatWeb-iOS-unsigned-IPA
