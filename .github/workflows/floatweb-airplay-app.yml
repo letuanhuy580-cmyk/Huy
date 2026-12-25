@@ -9,10 +9,14 @@ on:
 permissions:
   contents: read
 
+# Keep only the newest build for this dedicated branch.
+concurrency:
+  group: floatweb-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    # Pin a known Xcode-capable image instead of following macos-latest
-    # (which now tracks macOS 26 and can change toolchains underneath us).
+    # Pin a known Xcode-capable image instead of following macos-latest.
     runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
@@ -53,10 +57,14 @@ jobs:
 
       - name: Install XcodeGen
         shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
         run: |
           set -euo pipefail
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            brew install --quiet xcodegen
           fi
           xcodegen --version
 
