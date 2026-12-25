@@ -64,6 +64,12 @@ jobs:
           find "$APP_ROOT/Sources/FloatWebApp" -type f -name '*.swift' -maxdepth 3 -print
           echo "===== AirPlay/video/toolbar code context ====="
           grep -RniE -C 5 'AVRoutePickerView|routePicker|airPlay|AirPlay|allowsAirPlay|mediaPlayback|toolbar|webkitShowPlaybackTargetPicker|AVPlayerViewController' "$APP_ROOT/Sources/FloatWebApp" --include='*.swift' || true
+          echo "===== BrowserViewController.swift: UI and media setup ====="
+          nl -ba "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift" | sed -n '1,360p'
+          echo "===== BrowserViewController.swift: app lifecycle and PiP ====="
+          nl -ba "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift" | sed -n '480,660p'
+          echo "===== AppDelegate.swift ====="
+          nl -ba "$APP_ROOT/Sources/FloatWebApp/AppDelegate.swift"
           echo "===== Project settings ====="
           grep -RniE 'allowsAirPlay|allowsInlineMediaPlayback|mediaTypesRequiringUserActionForPlayback|WKWebView' "$APP_ROOT" --include='*.swift' --include='*.yml' || true
 
