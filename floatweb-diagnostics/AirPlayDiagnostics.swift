@@ -89,6 +89,8 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
     private let queue = DispatchQueue(label: "com.huy.floatweb.airplay.diagnostics")
     private let lock = NSLock()
     private var started = false
+    private let sessionID = String(UUID().uuidString.prefix(8))
+    private var lastWriteError: String?
 
     private var logURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -145,30 +147,91 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
         let details = fields.keys.sorted().map { key in
             "\(key)=\(fields[key] ?? "")"
         }.joined(separator: " ")
-        let line = "\(formatter.string(from: Date())) event=\(event) \(details)\n"
+        let line = "\(formatter.string(from: Date())) event=\(event) session=\(sessionID) \(details)\n"
         NSLog("[FloatWebAirPlay] %@", line.trimmingCharacters(in: .newlines))
 
         queue.async { [weak self] in
             guard let self else { return }
             let url = self.logURL
             let fileManager = FileManager.default
-            if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
-               let size = attributes[.size] as? NSNumber,
-               size.intValue > 2 * 1024 * 1024 {
-                try? fileManager.removeItem(at: url)
-            }
+            do {
+                try fileManager.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+                   let size = attributes[.size] as? NSNumber,
+                   size.intValue > 2 * 1024 * 1024 {
+                    try fileManager.removeItem(at: url)
+                    let marker = "\(ISO8601DateFormatter().string(from: Date())) event=diagnostics.log_rotated reason=size_limit session=\(self.sessionID)\\n"
+                    try Data(marker.utf8).write(to: url, options: .atomic)
+                }
 
-            guard let data = line.data(using: .utf8) else { return }
-            if fileManager.fileExists(atPath: url.path), let handle = try? FileHandle(forWritingTo: url) {
-                do {
+                guard let data = line.data(using: .utf8) else { return }
+                if fileManager.fileExists(atPath: url.path) {
+                    let handle = try FileHandle(forWritingTo: url)
+                    defer { try? handle.close() }
                     try handle.seekToEnd()
                     try handle.write(contentsOf: data)
-                    try handle.close()
-                } catch {
-                    try? handle.close()
+                } else {
+                    try data.write(to: url, options: .atomic)
                 }
-            } else {
-                try? data.write(to: url, options: .atomic)
+                self.lastWriteError = nil
+            } catch {
+                self.lastWriteError = error.localizedDescription
+                NSLog("[FloatWebAirPlay] log_write_failed: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    struct LogSnapshot {
+        let text: String
+        let byteCount: Int
+        let modifiedAt: Date?
+        let writeError: String?
+    }
+
+    /// Waits for every queued append before reading, so the in-app viewer never shows a stale file.
+    func readLogSnapshot() -> LogSnapshot {
+        queue.sync {
+            let url = logURL
+            let data = (try? Data(contentsOf: url)) ?? Data()
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let modifiedAt = attributes?[.modificationDate] as? Date
+            return LogSnapshot(
+                text: String(data: data, encoding: .utf8) ?? "",
+                byteCount: data.count,
+                modifiedAt: modifiedAt,
+                writeError: lastWriteError
+            )
+        }
+    }
+
+    /// Returns the same Documents log after all pending writes have completed.
+    func logFileURLForSharing() -> URL? {
+        queue.sync {
+            FileManager.default.fileExists(atPath: logURL.path) ? logURL : nil
+        }
+    }
+
+    /// Clears the visible log synchronously, then records a fresh marker.
+    func clearLog() {
+        queue.sync {
+            let url = logURL
+            do {
+                try FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try FileManager.default.removeItem(at: url)
+                }
+                let marker = "\(ISO8601DateFormatter().string(from: Date())) event=diagnostics.log_cleared session=\(sessionID)\\n"
+                try Data(marker.utf8).write(to: url, options: .atomic)
+                lastWriteError = nil
+            } catch {
+                lastWriteError = error.localizedDescription
+                NSLog("[FloatWebAirPlay] log_clear_failed: %@", error.localizedDescription)
             }
         }
     }
