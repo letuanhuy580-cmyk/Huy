@@ -55,6 +55,18 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
+      - name: Inspect video and AirPlay implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          echo "===== Swift source inventory ====="
+          find "$APP_ROOT/Sources/FloatWebApp" -type f -name '*.swift' -maxdepth 3 -print
+          echo "===== AirPlay/video/toolbar code context ====="
+          grep -RniE -C 5 'AVRoutePickerView|routePicker|airPlay|AirPlay|allowsAirPlay|mediaPlayback|toolbar|webkitShowPlaybackTargetPicker|AVPlayerViewController' "$APP_ROOT/Sources/FloatWebApp" --include='*.swift' || true
+          echo "===== Project settings ====="
+          grep -RniE 'allowsAirPlay|allowsInlineMediaPlayback|mediaTypesRequiringUserActionForPlayback|WKWebView' "$APP_ROOT" --include='*.swift' --include='*.yml' || true
+
       - name: Configure long-form video AirPlay routing
         shell: bash
         run: |
