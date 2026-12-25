@@ -55,6 +55,41 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
+      - name: Configure long-form video AirPlay routing
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          python3 - "$APP_ROOT" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          delegate = root / "Sources/FloatWebApp/AppDelegate.swift"
+          info_plist = root / "Config/Info.plist"
+
+          source = delegate.read_text()
+          old = "try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers, .allowAirPlay])"
+          new = "try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [])"
+          if old in source:
+              source = source.replace(old, new, 1)
+              delegate.write_text(source)
+              print("Updated AVAudioSession to use the long-form video route-sharing policy.")
+          elif new in source:
+              print("AVAudioSession already uses the long-form video route-sharing policy.")
+          else:
+              raise SystemExit("Expected AVAudioSession setup was not found; refusing an unsafe patch.")
+
+          with info_plist.open("rb") as stream:
+              plist = plistlib.load(stream)
+          plist["AVInitialRouteSharingPolicy"] = "LongFormVideo"
+          with info_plist.open("wb") as stream:
+              plistlib.dump(plist, stream, fmt=plistlib.FMT_XML, sort_keys=False)
+          print("Set AVInitialRouteSharingPolicy=LongFormVideo in Config/Info.plist.")
+          PY
+          plutil -lint "$APP_ROOT/Config/Info.plist"
+          
       - name: Inspect external media playback implementation
         shell: bash
         run: |
@@ -70,7 +105,7 @@ jobs:
               r"AirPlay|AVRoutePickerView|AVPlayer|AVPlayerViewController|"
               r"allowsAirPlay|externalPlayback|usesExternalPlayback|"
               r"allowsInlineMediaPlayback|WKWebView|AVAudioSession|"
-              r"videoPlaybackRequiresUserAction|mediaTypesRequiringUserAction",
+              r"videoPlaybackRequiresUserAction|mediaTypesRequiringUserAction|AVInitialRouteSharingPolicy|LongFormVideo",
               re.I,
           )
           files = list(root.rglob("*.swift")) + list(root.rglob("*.plist")) + list(root.rglob("*.entitlements"))
