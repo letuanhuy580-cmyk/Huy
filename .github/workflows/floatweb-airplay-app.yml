@@ -55,6 +55,52 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
+      - name: Inspect external media playback implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          python3 - "$APP_ROOT" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          patterns = re.compile(
+              r"AirPlay|AVRoutePickerView|AVPlayer|AVPlayerViewController|"
+              r"allowsAirPlay|externalPlayback|usesExternalPlayback|"
+              r"allowsInlineMediaPlayback|WKWebView|AVAudioSession|"
+              r"videoPlaybackRequiresUserAction|mediaTypesRequiringUserAction",
+              re.I,
+          )
+          files = list(root.rglob("*.swift")) + list(root.rglob("*.plist")) + list(root.rglob("*.entitlements"))
+          print(f"Scanning {len(files)} Swift/config files for AirPlay and media routing.")
+          emitted = 0
+          for path in files:
+              try:
+                  lines = path.read_text(errors="replace").splitlines()
+              except OSError:
+                  continue
+              hits = [i for i, line in enumerate(lines) if patterns.search(line)]
+              if not hits:
+                  continue
+              print(f"\n===== {path.relative_to(root)} ({len(hits)} matches) =====")
+              selected = set()
+              for i in hits:
+                  selected.update(range(max(0, i-4), min(len(lines), i+5)))
+              previous = -2
+              for i in sorted(selected):
+                  if i > previous + 1:
+                      print("...")
+                  print(f"{i+1}: {lines[i][:300]}")
+                  previous = i
+                  emitted += 1
+                  if emitted >= 650:
+                      print("\n[truncated at 650 context lines]")
+                      raise SystemExit(0)
+          print(f"\nInspection complete; emitted {emitted} context lines.")
+          PY
+
       - name: Install FloatWeb app icon
         shell: bash
         run: |
