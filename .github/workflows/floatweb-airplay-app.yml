@@ -55,26 +55,199 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
-      - name: Inspect video and AirPlay implementation
+      - name: Add direct video AirPlay picker
         shell: bash
         run: |
           set -euo pipefail
           APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
-          echo "===== Swift source inventory ====="
-          find "$APP_ROOT/Sources/FloatWebApp" -type f -name '*.swift' -maxdepth 3 -print
-          echo "===== AirPlay/video/toolbar code context ====="
-          grep -RniE -C 5 'AVRoutePickerView|routePicker|airPlay|AirPlay|allowsAirPlay|mediaPlayback|toolbar|webkitShowPlaybackTargetPicker|AVPlayerViewController' "$APP_ROOT/Sources/FloatWebApp" --include='*.swift' || true
-          echo "===== BrowserViewController.swift: UI and media setup ====="
-          nl -ba "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift" | sed -n '1,360p'
-          echo "===== BrowserViewController.swift: app lifecycle and PiP ====="
-          nl -ba "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift" | sed -n '480,660p'
-          echo "===== AppDelegate.swift ====="
-          nl -ba "$APP_ROOT/Sources/FloatWebApp/AppDelegate.swift"
-          echo "===== Project settings ====="
-          grep -RniE 'allowsAirPlay|allowsInlineMediaPlayback|mediaTypesRequiringUserActionForPlayback|WKWebView' "$APP_ROOT" --include='*.swift' --include='*.yml' || true
+          python3 - "$APP_ROOT" <<'PY'
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1]) / "Sources/FloatWebApp"
+          path = root / "BrowserViewController.swift"
+          source = path.read_text()
+
+          def replace_once(old, new, label):
+              global source
+              if new in source:
+                  print(f"{label}: already installed")
+                  return
+              if old not in source:
+                  raise SystemExit(f"Could not find expected source anchor: {label}")
+              source = source.replace(old, new, 1)
+              print(f"{label}: installed")
+
+          replace_once(
+              "    private let routePicker = AVRoutePickerView()\n",
+              "    private let routePicker = AVRoutePickerView()\n"
+              "    private let videoAirPlayButton = UIButton(type: .system)\n"
+              "    private static let videoAirPlayPickerScript = #\"\"\"\n"
+              "    (() => {\n"
+              "      const command = \"__floatweb_native_video_airplay_picker_20261226\";\n"
+              "      if (window.__floatWebVideoAirPlayPickerInstalled) return;\n"
+              "      window.__floatWebVideoAirPlayPickerInstalled = true;\n"
+              "\n"
+              "      const report = (eventName, video, extra = {}) => {\n"
+              "        try {\n"
+              "          const source = video ? (video.currentSrc || video.src || \"\") : \"\";\n"
+              "          let sourceHost = \"\";\n"
+              "          try { sourceHost = source ? new URL(source, location.href).hostname : location.hostname; }\n"
+              "          catch (_) { sourceHost = location.hostname; }\n"
+              "          const rect = video ? video.getBoundingClientRect() : null;\n"
+              "          const info = {\n"
+              "            event: eventName,\n"
+              "            pageHost: location.hostname,\n"
+              "            sourceHost: sourceHost,\n"
+              "            tag: video ? \"video\" : \"document\",\n"
+              "            mediaID: video ? (video.dataset.floatwebAirPlayDiagId || \"untracked\") : null,\n"
+              "            paused: video ? !!video.paused : null,\n"
+              "            readyState: video ? video.readyState : null,\n"
+              "            networkState: video ? video.networkState : null,\n"
+              "            currentTime: video && Number.isFinite(video.currentTime) ? Math.round(video.currentTime * 10) / 10 : null,\n"
+              "            videoWidth: video ? video.videoWidth : null,\n"
+              "            videoHeight: video ? video.videoHeight : null,\n"
+              "            wirelessTarget: video && typeof video.webkitCurrentPlaybackTargetIsWireless === \"boolean\" ? video.webkitCurrentPlaybackTargetIsWireless : null,\n"
+              "            isVisible: rect ? (rect.width > 0 && rect.height > 0) : null,\n"
+              "            inViewport: rect ? (rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth) : null\n"
+              "          };\n"
+              "          Object.keys(extra).forEach(key => { info[key] = String(extra[key]); });\n"
+              "          window.webkit.messageHandlers.floatwebAirPlayDiagnostics.postMessage(info);\n"
+              "        } catch (_) {}\n"
+              "      };\n"
+              "\n"
+              "      const chooseVideo = () => {\n"
+              "        const candidates = Array.from(document.querySelectorAll(\"video\")).filter(video => !video.ended);\n"
+              "        const score = video => {\n"
+              "          const rect = video.getBoundingClientRect();\n"
+              "          const style = getComputedStyle(video);\n"
+              "          const visible = rect.width > 0 && rect.height > 0 && style.display !== \"none\" && style.visibility !== \"hidden\" && Number(style.opacity || 1) > 0;\n"
+              "          const inViewport = rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;\n"
+              "          return (!video.paused ? 1e12 : 0) + (video.readyState >= 2 ? 1e9 : 0) + (visible ? 1e6 : 0) + (inViewport ? 1e5 : 0) + Math.min(rect.width * rect.height, 1e5);\n"
+              "        };\n"
+              "        return candidates.sort((a, b) => score(b) - score(a))[0] || null;\n"
+              "      };\n"
+              "\n"
+              "      window.addEventListener(\"message\", event => {\n"
+              "        const data = event.data;\n"
+              "        if (!data || data.type !== command) return;\n"
+              "        if (event.source !== window && event.source !== window.parent) return;\n"
+              "\n"
+              "        const video = chooseVideo();\n"
+              "        if (!video) {\n"
+              "          report(\"toolbar.video_airplay.no_video\", null);\n"
+              "        } else if (typeof video.webkitShowPlaybackTargetPicker !== \"function\") {\n"
+              "          report(\"toolbar.video_airplay.unsupported\", video);\n"
+              "        } else {\n"
+              "          report(\"toolbar.video_airplay.picker_requested\", video);\n"
+              "          try {\n"
+              "            video.webkitShowPlaybackTargetPicker();\n"
+              "            report(\"toolbar.video_airplay.picker_invoked\", video);\n"
+              "          } catch (error) {\n"
+              "            report(\"toolbar.video_airplay.picker_error\", video, { errorName: error && error.name ? error.name : \"unknown\" });\n"
+              "          }\n"
+              "        }\n"
+              "\n"
+              "        // Forward the same user-initiated request through nested player frames.\n"
+              "        document.querySelectorAll(\"iframe\").forEach(frame => {\n"
+              "          try { if (frame.contentWindow) frame.contentWindow.postMessage(data, \"*\"); } catch (_) {}\n"
+              "        });\n"
+              "      }, false);\n"
+              "    })();\n"
+              "    \"\"\"#\n",
+              "Native per-video AirPlay picker script"
+          )
+
+          replace_once(
+              "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n",
+              "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n"
+              "        configureButton(videoAirPlayButton, symbol: \"airplayvideo\", title: \"Truyền video qua AirPlay\", action: #selector(requestVideoAirPlay))\n",
+              "Configure video AirPlay toolbar button"
+          )
+
+          replace_once(
+              "        topBar.addArrangedSubview(routePicker)\n"
+              "        topBar.addArrangedSubview(menuButton)\n",
+              "        topBar.addArrangedSubview(routePicker)\n"
+              "        topBar.addArrangedSubview(videoAirPlayButton)\n"
+              "        topBar.addArrangedSubview(menuButton)\n",
+              "Place video AirPlay button in toolbar"
+          )
+
+          replace_once(
+              "        routePicker.heightAnchor.constraint(equalToConstant: 40).isActive = true\n"
+              "        menuButton.widthAnchor.constraint(equalToConstant: 38).isActive = true\n",
+              "        routePicker.heightAnchor.constraint(equalToConstant: 40).isActive = true\n"
+              "        videoAirPlayButton.widthAnchor.constraint(equalToConstant: 38).isActive = true\n"
+              "        menuButton.widthAnchor.constraint(equalToConstant: 38).isActive = true\n",
+              "Size video AirPlay toolbar button"
+          )
+
+          script_anchor = (
+              "            controller.addUserScript(WKUserScript(\n"
+              "                source: BrowserScripts.autoPiP,\n"
+              "                injectionTime: .atDocumentStart,\n"
+              "                forMainFrameOnly: false\n"
+              "            ))\n"
+              "            configuration.userContentController = controller"
+          )
+          script_replacement = (
+              "            controller.addUserScript(WKUserScript(\n"
+              "                source: BrowserScripts.autoPiP,\n"
+              "                injectionTime: .atDocumentStart,\n"
+              "                forMainFrameOnly: false\n"
+              "            ))\n"
+              "            controller.addUserScript(WKUserScript(\n"
+              "                source: Self.videoAirPlayPickerScript,\n"
+              "                injectionTime: .atDocumentStart,\n"
+              "                forMainFrameOnly: false\n"
+              "            ))\n"
+              "            configuration.userContentController = controller"
+          )
+          replace_once(script_anchor, script_replacement, "Inject per-frame video AirPlay picker")
+
+          method_anchor = "    @objc private func requestPictureInPicture() {\n"
+          method = (
+              "    @objc private func requestVideoAirPlay() {\n"
+              "        guard let webView = activeTab?.webView else {\n"
+              "            showNotice(\"Không có tab đang hoạt động\")\n"
+              "            return\n"
+              "        }\n"
+              "        let script = #\"\"\"\n"
+              "        (() => {\n"
+              "          const request = { type: \"__floatweb_native_video_airplay_picker_20261226\" };\n"
+              "          const frames = Array.from(document.querySelectorAll(\"iframe\"));\n"
+              "          window.postMessage(request, \"*\");\n"
+              "          frames.forEach(frame => {\n"
+              "            try { if (frame.contentWindow) frame.contentWindow.postMessage(request, \"*\"); } catch (_) {}\n"
+              "          });\n"
+              "          return { mainFrameVideos: document.querySelectorAll(\"video\").length, frames: frames.length };\n"
+              "        })();\n"
+              "        \"\"\"#\n"
+              "        AirPlayDiagnostics.shared.record(event: \"toolbar.video_airplay.button_tapped\", fields: [\"host\": webView.url?.host ?? \"unknown\"])\n"
+              "        webView.evaluateJavaScript(script) { [weak self] result, error in\n"
+              "            DispatchQueue.main.async {\n"
+              "                if error != nil {\n"
+              "                    self?.showNotice(\"Không gửi được yêu cầu AirPlay video\")\n"
+              "                } else if let info = result as? [String: Any],\n"
+              "                          (info[\"mainFrameVideos\"] as? Int ?? 0) == 0,\n"
+              "                          (info[\"frames\"] as? Int ?? 0) == 0 {\n"
+              "                    self?.showNotice(\"Không tìm thấy video trên trang này\")\n"
+              "                } else {\n"
+              "                    self?.showNotice(\"Đã gửi yêu cầu chọn AirPlay cho video\")\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "    }\n"
+              "\n"
+          )
+          replace_once(method_anchor, method + method_anchor, "Add native per-video AirPlay action")
+
+          path.write_text(source)
+          print("Installed a dedicated video AirPlay control while retaining the general AVRoutePickerView.")
+          PY
 
       - name: Configure long-form video AirPlay routing
-        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -112,7 +285,6 @@ jobs:
           plutil -lint "$APP_ROOT/Config/Info.plist"
           
       - name: Add AirPlay runtime diagnostics
-        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -159,7 +331,6 @@ jobs:
           PY
 
       - name: Install FloatWeb app icon
-        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -192,7 +363,6 @@ jobs:
           echo "Installed FloatWeb AppIcon asset catalog."
 
       - name: Install XcodeGen
-        if: false
         shell: bash
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -206,7 +376,6 @@ jobs:
           xcodegen --version
 
       - name: Generate and build unsigned iOS app
-        if: false
         shell: bash
         run: |
           set -euo pipefail
@@ -240,7 +409,6 @@ jobs:
           echo "Created an unsigned IPA. Re-sign it before installing on iOS."
 
       - name: Upload unsigned IPA
-        if: false
         uses: actions/upload-artifact@v4
         with:
           name: FloatWeb-iOS-unsigned-IPA
