@@ -471,48 +471,48 @@ jobs:
           if method_start < 0 or method_end < 0:
               raise SystemExit("Could not locate native video AirPlay action.")
           new_method = r'''    @objc private func requestVideoAirPlay() {
-        guard let webView = activeTab?.webView else {
-            showNotice("Không có tab đang hoạt động")
-            return
-        }
-        let script = #"""
-        (() => {
-          const request = {
-            type: "__floatweb_native_video_airplay_picker_20261226",
-            action: "highlight"
-          };
-          window.postMessage(request, "*");
-          const frames = Array.from(document.querySelectorAll("iframe"));
-          frames.forEach(frame => {
-            try { if (frame.contentWindow) frame.contentWindow.postMessage(request, "*"); } catch (_) {}
-          });
-          return {
-            videos: document.querySelectorAll("video").length,
-            frames: frames.length
-          };
-        })();
-        """#
-        AirPlayDiagnostics.shared.record(
-            event: "toolbar.video_airplay.highlight_tapped",
-            fields: ["host": webView.url?.host ?? "unknown"]
-        )
-        webView.evaluateJavaScript(script) { [weak self] result, error in
-            DispatchQueue.main.async {
-                if error != nil {
-                    self?.showNotice("Không tìm thấy điều khiển video AirPlay")
-                    return
-                }
-                let info = result as? [String: Any]
-                let videos = info?["videos"] as? Int ?? 0
-                let frames = info?["frames"] as? Int ?? 0
-                if videos == 0 && frames == 0 {
-                    self?.showNotice("Trang này chưa có video để truyền")
-                } else {
-                    self?.showNotice("Chạm nút AirPlay nổi trên video để chọn TV")
-                }
-            }
-        }
-    }
+                  guard let webView = activeTab?.webView else {
+                      showNotice("Không có tab đang hoạt động")
+                      return
+                  }
+                  let script = #"""
+                  (() => {
+                    const request = {
+                      type: "__floatweb_native_video_airplay_picker_20261226",
+                      action: "highlight"
+                    };
+                    window.postMessage(request, "*");
+                    const frames = Array.from(document.querySelectorAll("iframe"));
+                    frames.forEach(frame => {
+                      try { if (frame.contentWindow) frame.contentWindow.postMessage(request, "*"); } catch (_) {}
+                    });
+                    return {
+                      videos: document.querySelectorAll("video").length,
+                      frames: frames.length
+                    };
+                  })();
+                  """#
+                  AirPlayDiagnostics.shared.record(
+                      event: "toolbar.video_airplay.highlight_tapped",
+                      fields: ["host": webView.url?.host ?? "unknown"]
+                  )
+                  webView.evaluateJavaScript(script) { [weak self] result, error in
+                      DispatchQueue.main.async {
+                          if error != nil {
+                              self?.showNotice("Không tìm thấy điều khiển video AirPlay")
+                              return
+                          }
+                          let info = result as? [String: Any]
+                          let videos = info?["videos"] as? Int ?? 0
+                          let frames = info?["frames"] as? Int ?? 0
+                          if videos == 0 && frames == 0 {
+                              self?.showNotice("Trang này chưa có video để truyền")
+                          } else {
+                              self?.showNotice("Chạm nút AirPlay nổi trên video để chọn TV")
+                          }
+                      }
+                  }
+              }
 
 '''
           source = source[:method_start] + new_method + source[method_end:]
