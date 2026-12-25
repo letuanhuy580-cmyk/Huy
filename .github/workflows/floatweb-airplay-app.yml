@@ -514,7 +514,7 @@ jobs:
                   }
               }
 
-'''
+          '''
           source = source[:method_start] + new_method + source[method_end:]
           path.write_text(source)
           print("Installed gesture-bound AirPlay control inside each video frame.")
