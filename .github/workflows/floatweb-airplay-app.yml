@@ -55,6 +55,35 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
+      - name: Inspect app diagnostic integration points
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          echo "===== project.yml ====="
+          cat "$APP_ROOT/project.yml"
+          echo "===== AppDelegate.swift ====="
+          cat "$APP_ROOT/Sources/FloatWebApp/AppDelegate.swift"
+          echo "===== BrowserViewController.swift integration points ====="
+          python3 - "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift" <<'PY'
+          import re, sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          lines = path.read_text().splitlines()
+          patterns = re.compile(r"menuButton|UIAlertController|WKUserContentController|WKScriptMessageHandler|func makeWebView|func configure|func showNotice|UIActivityViewController|routePicker|AVRoutePickerView|viewDidLoad", re.I)
+          hits = [i for i, line in enumerate(lines) if patterns.search(line)]
+          ranges = set()
+          for i in hits:
+              ranges.update(range(max(0, i-5), min(len(lines), i+12)))
+          previous = -2
+          for i in sorted(ranges):
+              if i > previous+1: print("...")
+              print(f"{i+1}: {lines[i]}")
+              previous = i
+          PY
+          echo "===== PopupGestureMonitor.swift ====="
+          cat "$APP_ROOT/Sources/FloatWebApp/PopupGestureMonitor.swift"
+
       - name: Configure long-form video AirPlay routing
         shell: bash
         run: |
