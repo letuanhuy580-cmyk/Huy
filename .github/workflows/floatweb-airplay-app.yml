@@ -11,11 +11,22 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
-    timeout-minutes: 45
+    # Pin a known Xcode-capable image instead of following macos-latest
+    # (which now tracks macOS 26 and can change toolchains underneath us).
+    runs-on: macos-15-intel
+    timeout-minutes: 60
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
+      - name: Runner preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
+          sw_vers
+          xcodebuild -version
+          df -h /
 
       - name: Restore app source archive
         shell: bash
@@ -41,13 +52,18 @@ jobs:
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Generate and build unsigned iOS app
         shell: bash
         run: |
           set -euo pipefail
-          xcodebuild -version
           cd "$RUNNER_TEMP/FloatWeb_AirPlay_App"
           xcodegen generate --spec project.yml
           xcodebuild \
@@ -57,6 +73,7 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/FloatWebDerivedData" \
+            -jobs 3 \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
