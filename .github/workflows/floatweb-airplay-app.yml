@@ -1,0 +1,84 @@
+name: FloatWeb standalone iOS IPA
+
+on:
+  push:
+    branches:
+      - floatweb-airplay-app
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Restore app source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$RUNNER_TEMP/FloatWeb_AirPlay_iOS_3.0.1.tar.xz"
+          python3 - "$ARCHIVE" <<'PY'
+          import base64
+          import sys
+          from pathlib import Path
+
+          chunks = sorted(Path("build-source").glob("*.b64"))
+          if len(chunks) != 6:
+              raise SystemExit(f"Expected 6 source chunks, found {len(chunks)}")
+          encoded = b"".join(chunk.read_bytes().strip() for chunk in chunks)
+          if len(encoded) != 21512:
+              raise SystemExit(f"Unexpected archive base64 length: {len(encoded)}")
+          archive = base64.b64decode(encoded, validate=True)
+          Path(sys.argv[1]).write_bytes(archive)
+          print(f"Restored source archive: {len(archive)} bytes")
+          PY
+          tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
+          test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate and build unsigned iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          cd "$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          xcodegen generate --spec project.yml
+          xcodebuild \
+            -project FloatWeb.xcodeproj \
+            -scheme FloatWeb \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/FloatWebDerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP="$RUNNER_TEMP/FloatWebDerivedData/Build/Products/Release-iphoneos/FloatWeb.app"
+          test -d "$APP"
+          test -s "$APP/FloatWeb"
+          test -f "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
+
+          mkdir -p "$RUNNER_TEMP/FloatWebPackage/Payload"
+          ditto "$APP" "$RUNNER_TEMP/FloatWebPackage/Payload/FloatWeb.app"
+          (cd "$RUNNER_TEMP/FloatWebPackage" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/FloatWeb-unsigned.ipa" Payload)
+          test -s "$GITHUB_WORKSPACE/FloatWeb-unsigned.ipa"
+          unzip -l "$GITHUB_WORKSPACE/FloatWeb-unsigned.ipa" | grep -E 'Payload/FloatWeb.app/Info.plist|Payload/FloatWeb.app/FloatWeb'
+          echo "Created an unsigned IPA. Re-sign it before installing on iOS."
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatWeb-iOS-unsigned-IPA
+          path: FloatWeb-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
