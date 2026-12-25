@@ -163,7 +163,7 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
                    let size = attributes[.size] as? NSNumber,
                    size.intValue > 2 * 1024 * 1024 {
                     try fileManager.removeItem(at: url)
-                    let marker = "\(ISO8601DateFormatter().string(from: Date())) event=diagnostics.log_rotated reason=size_limit session=\(self.sessionID)\\n"
+                    let marker = "\(ISO8601DateFormatter().string(from: Date())) event=diagnostics.log_rotated reason=size_limit session=\(self.sessionID)\n"
                     try Data(marker.utf8).write(to: url, options: .atomic)
                 }
 
