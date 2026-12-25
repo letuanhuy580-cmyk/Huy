@@ -1,1 +1,0 @@
-Temporary source inspection trigger.
