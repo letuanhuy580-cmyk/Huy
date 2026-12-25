@@ -59,6 +59,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "===== XcodeGen project spec ====="
+          cat "$RUNNER_TEMP/FloatWeb_AirPlay_App/project.yml"
+          echo "===== App source inventory ====="
+          find "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp" -maxdepth 2 -type f -print
           APP="$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp/BrowserViewController.swift"
           python3 - "$APP" <<'PY'
           import re
