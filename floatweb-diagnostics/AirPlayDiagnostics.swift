@@ -180,6 +180,7 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             "networkState", "currentTime", "duration", "videoWidth", "videoHeight",
             "wirelessTarget", "hasWirelessTarget", "playbackTargetAvailability",
             "mediaID", "isVisible", "inViewport", "boxWidth", "boxHeight",
+            "trustedGesture", "userActivation", "targetAvailability",
             "errorCode", "visibility"
         ]
         var fields: [String: String] = [:]
