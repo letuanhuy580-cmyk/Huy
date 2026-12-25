@@ -12,15 +12,36 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
     static let mediaProbeScript = #"""
     (() => {
       const bridgeName = "floatwebAirPlayDiagnostics";
-      const emit = (eventName, element) => {
+      let nextMediaID = 0;
+      const emit = (eventName, element, mediaEvent = null) => {
         try {
           const media = element && (element instanceof HTMLMediaElement);
           const source = media ? (element.currentSrc || element.src || "") : "";
           let sourceHost = "";
           try { sourceHost = source ? new URL(source, location.href).hostname : location.hostname; }
           catch (_) { sourceHost = location.hostname; }
+          const rect = media ? element.getBoundingClientRect() : null;
+          const style = media ? getComputedStyle(element) : null;
+          const mediaID = media
+            ? (element.dataset.floatwebAirPlayDiagId || (element.dataset.floatwebAirPlayDiagId = String(++nextMediaID)))
+            : null;
+          const visible = media ? (
+            rect.width > 0 && rect.height > 0 &&
+            style.display !== "none" && style.visibility !== "hidden" &&
+            Number(style.opacity || 1) > 0
+          ) : null;
+          const inViewport = media ? (
+            rect.bottom > 0 && rect.right > 0 &&
+            rect.top < window.innerHeight && rect.left < window.innerWidth
+          ) : null;
           const info = {
             event: eventName,
+            mediaID: mediaID,
+            isVisible: visible,
+            inViewport: inViewport,
+            boxWidth: media ? Math.round(rect.width) : null,
+            boxHeight: media ? Math.round(rect.height) : null,
+            playbackTargetAvailability: mediaEvent && mediaEvent.availability ? String(mediaEvent.availability) : null,
             pageHost: location.hostname,
             sourceHost: sourceHost,
             tag: media ? element.tagName.toLowerCase() : "document",
@@ -46,9 +67,10 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
         const events = [
           "loadstart", "loadedmetadata", "loadeddata", "canplay", "play", "playing",
           "pause", "waiting", "stalled", "suspend", "ended", "error",
+          "webkitplaybacktargetavailabilitychanged",
           "webkitcurrentplaybacktargetiswirelesschanged", "webkitpresentationmodechanged"
         ];
-        events.forEach(name => element.addEventListener(name, () => emit(name, element), { passive: true }));
+        events.forEach(name => element.addEventListener(name, event => emit(name, element, event), { passive: true }));
         emit("observed", element);
       };
       const scan = root => {
@@ -156,7 +178,9 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
         let allowedKeys = [
             "event", "pageHost", "sourceHost", "tag", "paused", "muted", "readyState",
             "networkState", "currentTime", "duration", "videoWidth", "videoHeight",
-            "wirelessTarget", "hasWirelessTarget", "errorCode", "visibility"
+            "wirelessTarget", "hasWirelessTarget", "playbackTargetAvailability",
+            "mediaID", "isVisible", "inViewport", "boxWidth", "boxHeight",
+            "errorCode", "visibility"
         ]
         var fields: [String: String] = [:]
         for key in allowedKeys {
