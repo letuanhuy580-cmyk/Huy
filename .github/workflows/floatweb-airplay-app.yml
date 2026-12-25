@@ -55,6 +55,38 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
+      - name: Install FloatWeb app icon
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          ASSET_CATALOG="$(find "$APP_ROOT" -type d -name '*.xcassets' -print -quit)"
+          if [ -z "$ASSET_CATALOG" ]; then
+            ASSET_CATALOG="$APP_ROOT/Sources/FloatWebApp/Assets.xcassets"
+          fi
+          ICON_SET="$ASSET_CATALOG/AppIcon.appiconset"
+          mkdir -p "$ICON_SET"
+          base64 --decode branding/FloatWebIcon.jpg.b64 > "$RUNNER_TEMP/FloatWebIcon.jpg"
+          sips -s format png -z 1024 1024 "$RUNNER_TEMP/FloatWebIcon.jpg" --out "$ICON_SET/AppIcon.png" >/dev/null
+          cat > "$ICON_SET/Contents.json" <<'JSON'
+          {
+            "images": [
+              {
+                "filename": "AppIcon.png",
+                "idiom": "universal",
+                "platform": "ios",
+                "size": "1024x1024"
+              }
+            ],
+            "info": {
+              "author": "xcode",
+              "version": 1
+            }
+          }
+          JSON
+          sips -g pixelWidth -g pixelHeight "$ICON_SET/AppIcon.png"
+          echo "Installed FloatWeb AppIcon asset catalog."
+
       - name: Install XcodeGen
         shell: bash
         env:
