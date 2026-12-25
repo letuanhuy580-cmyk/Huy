@@ -55,33 +55,6 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
-      - name: Inspect log entry points
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "===== XcodeGen project spec ====="
-          cat "$RUNNER_TEMP/FloatWeb_AirPlay_App/project.yml"
-          echo "===== App source inventory ====="
-          find "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp" -maxdepth 2 -type f -print
-          APP="$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp/BrowserViewController.swift"
-          python3 - "$APP" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
-          lines = Path(sys.argv[1]).read_text().splitlines()
-          patterns = re.compile(r'menuButton|showMenu|UIAlertController|UIAlertAction|@objc.*menu|private func|func viewDidLoad|func setup|func configure|topBar\.addArrangedSubview|addTarget\(', re.I)
-          hits = [i for i, line in enumerate(lines) if patterns.search(line)]
-          print("SOURCE_LINES", len(lines))
-          print("MATCHES", len(hits))
-          shown = set()
-          for i in hits:
-              for j in range(max(0, i-5), min(len(lines), i+9)):
-                  if j not in shown:
-                      print(f"{j+1}: {lines[j]}")
-                      shown.add(j)
-              print("---")
-          PY
-
       - name: Add direct video AirPlay picker
         shell: bash
         run: |
@@ -628,6 +601,64 @@ jobs:
               browser_source = browser_source.replace(anchor, hook, 1)
           browser.write_text(browser_source)
           print("Installed AirPlayDiagnostics.swift and connected runtime media events.")
+          PY
+
+      - name: Add in-app AirPlay log viewer
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          cp "$GITHUB_WORKSPACE/floatweb-diagnostics/AirPlayLogsViewController.swift" "$APP_ROOT/Sources/FloatWebApp/AirPlayLogsViewController.swift"
+          python3 - "$APP_ROOT" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1]) / "Sources/FloatWebApp/BrowserViewController.swift"
+          source = path.read_text()
+
+          def replace_once(old, new, label):
+              global source
+              if new in source:
+                  print(f"{label}: already installed")
+                  return
+              if old not in source:
+                  raise SystemExit(f"Could not find expected source anchor: {label}")
+              source = source.replace(old, new, 1)
+              print(f"{label}: installed")
+
+          replace_once(
+              '        sheet.addAction(UIAlertAction(title: "Cài đặt trình duyệt", style: .default, handler: { [weak self] _ in self?.showGeneralMenu() }))\n',
+              '        sheet.addAction(UIAlertAction(title: "Nhật ký AirPlay", style: .default, handler: { [weak self] _ in self?.showAirPlayLogs() }))\n'
+              '        sheet.addAction(UIAlertAction(title: "Cài đặt trình duyệt", style: .default, handler: { [weak self] _ in self?.showGeneralMenu() }))\n',
+              "Add AirPlay logs to site menu"
+          )
+
+          replace_once(
+              '        sheet.addAction(UIAlertAction(title: "Lịch sử", style: .default, handler: { [weak self] _ in self?.showHistory() }))\n',
+              '        sheet.addAction(UIAlertAction(title: "Lịch sử", style: .default, handler: { [weak self] _ in self?.showHistory() }))\n'
+              '        sheet.addAction(UIAlertAction(title: "Nhật ký AirPlay", style: .default, handler: { [weak self] _ in self?.showAirPlayLogs() }))\n',
+              "Add AirPlay logs to general menu"
+          )
+
+          method_anchor = "    private func presentPopoverSafe(_ alert: UIAlertController, source: UIView) {\n"
+          method = (
+              "    private func showAirPlayLogs() {\n"
+              "        AirPlayDiagnostics.shared.record(event: \"diagnostics.viewer.opened\")\n"
+              "        let logs = AirPlayLogsViewController()\n"
+              "        let navigation = UINavigationController(rootViewController: logs)\n"
+              "        navigation.modalPresentationStyle = .pageSheet\n"
+              "        if #available(iOS 15.0, *) {\n"
+              "            navigation.sheetPresentationController?.detents = [.large()]\n"
+              "            navigation.sheetPresentationController?.prefersGrabberVisible = true\n"
+              "        }\n"
+              "        present(navigation, animated: true)\n"
+              "    }\n"
+              "\n"
+          )
+          replace_once(method_anchor, method + method_anchor, "Add AirPlay log viewer presenter")
+
+          path.write_text(source)
+          print("Installed in-app AirPlay log viewer and menu entry points.")
           PY
 
       - name: Install FloatWeb app icon
