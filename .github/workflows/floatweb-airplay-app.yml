@@ -55,35 +55,6 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP"
           test -d "$RUNNER_TEMP/FloatWeb_AirPlay_App/Sources/FloatWebApp"
 
-      - name: Inspect app diagnostic integration points
-        shell: bash
-        run: |
-          set -euo pipefail
-          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
-          echo "===== project.yml ====="
-          cat "$APP_ROOT/project.yml"
-          echo "===== AppDelegate.swift ====="
-          cat "$APP_ROOT/Sources/FloatWebApp/AppDelegate.swift"
-          echo "===== BrowserViewController.swift integration points ====="
-          python3 - "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift" <<'PY'
-          import re, sys
-          from pathlib import Path
-          path = Path(sys.argv[1])
-          lines = path.read_text().splitlines()
-          patterns = re.compile(r"menuButton|UIAlertController|WKUserContentController|WKScriptMessageHandler|func makeWebView|func configure|func showNotice|UIActivityViewController|routePicker|AVRoutePickerView|viewDidLoad", re.I)
-          hits = [i for i, line in enumerate(lines) if patterns.search(line)]
-          ranges = set()
-          for i in hits:
-              ranges.update(range(max(0, i-5), min(len(lines), i+12)))
-          previous = -2
-          for i in sorted(ranges):
-              if i > previous+1: print("...")
-              print(f"{i+1}: {lines[i]}")
-              previous = i
-          PY
-          echo "===== PopupGestureMonitor.swift ====="
-          cat "$APP_ROOT/Sources/FloatWebApp/PopupGestureMonitor.swift"
-
       - name: Configure long-form video AirPlay routing
         shell: bash
         run: |
@@ -113,6 +84,8 @@ jobs:
           with info_plist.open("rb") as stream:
               plist = plistlib.load(stream)
           plist["AVInitialRouteSharingPolicy"] = "LongFormVideo"
+          plist["UIFileSharingEnabled"] = True
+          plist["LSSupportsOpeningDocumentsInPlace"] = True
           with info_plist.open("wb") as stream:
               plistlib.dump(plist, stream, fmt=plistlib.FMT_XML, sort_keys=False)
           print("Set AVInitialRouteSharingPolicy=LongFormVideo in Config/Info.plist.")
@@ -124,15 +97,211 @@ jobs:
         run: |
           set -euo pipefail
           APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
+          cat > "$APP_ROOT/Sources/FloatWebApp/AirPlayDiagnostics.swift" <<'SWIFT'
+          import Foundation
+          import AVFoundation
+          import WebKit
+          import UIKit
+          
+          /// Privacy-conscious diagnostics for WebKit media playback and AirPlay routing.
+          /// It records event metadata only; never stores full URLs, query strings, page text, or account data.
+          final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
+              static let shared = AirPlayDiagnostics()
+              static let messageName = "floatwebAirPlayDiagnostics"
+          
+              static let mediaProbeScript = #"""
+              (() => {
+                const bridgeName = "floatwebAirPlayDiagnostics";
+                const emit = (eventName, element) => {
+                  try {
+                    const media = element && (element instanceof HTMLMediaElement);
+                    const source = media ? (element.currentSrc || element.src || "") : "";
+                    let sourceHost = "";
+                    try { sourceHost = source ? new URL(source, location.href).hostname : location.hostname; }
+                    catch (_) { sourceHost = location.hostname; }
+                    const info = {
+                      event: eventName,
+                      pageHost: location.hostname,
+                      sourceHost: sourceHost,
+                      tag: media ? element.tagName.toLowerCase() : "document",
+                      paused: media ? !!element.paused : null,
+                      muted: media ? !!element.muted : null,
+                      readyState: media ? element.readyState : null,
+                      networkState: media ? element.networkState : null,
+                      currentTime: media && Number.isFinite(element.currentTime) ? Math.round(element.currentTime * 10) / 10 : null,
+                      duration: media && Number.isFinite(element.duration) ? Math.round(element.duration * 10) / 10 : null,
+                      videoWidth: media && element instanceof HTMLVideoElement ? element.videoWidth : null,
+                      videoHeight: media && element instanceof HTMLVideoElement ? element.videoHeight : null,
+                      wirelessTarget: media && typeof element.webkitCurrentPlaybackTargetIsWireless === "boolean" ? element.webkitCurrentPlaybackTargetIsWireless : null,
+                      hasWirelessTarget: media && typeof element.webkitHasWirelessPlaybackTarget === "boolean" ? element.webkitHasWirelessPlaybackTarget : null,
+                      errorCode: media && element.error ? element.error.code : null,
+                      visibility: document.visibilityState
+                    };
+                    window.webkit.messageHandlers[bridgeName].postMessage(info);
+                  } catch (_) {}
+                };
+                const watch = element => {
+                  if (!(element instanceof HTMLMediaElement) || element.dataset.floatwebAirPlayDiag === "1") return;
+                  element.dataset.floatwebAirPlayDiag = "1";
+                  const events = [
+                    "loadstart", "loadedmetadata", "loadeddata", "canplay", "play", "playing",
+                    "pause", "waiting", "stalled", "suspend", "ended", "error",
+                    "webkitcurrentplaybacktargetiswirelesschanged", "webkitpresentationmodechanged"
+                  ];
+                  events.forEach(name => element.addEventListener(name, () => emit(name, element), { passive: true }));
+                  emit("observed", element);
+                };
+                const scan = root => {
+                  if (!root) return;
+                  if (root instanceof HTMLMediaElement) watch(root);
+                  if (root.querySelectorAll) root.querySelectorAll("video,audio").forEach(watch);
+                };
+                scan(document);
+                new MutationObserver(records => records.forEach(record => record.addedNodes.forEach(scan)))
+                  .observe(document.documentElement || document, { childList: true, subtree: true });
+                document.addEventListener("visibilitychange", () => emit("document.visibilitychange", null), { passive: true });
+                document.addEventListener("fullscreenchange", () => emit("document.fullscreenchange", null), { passive: true });
+              })();
+              """#
+          
+              private let queue = DispatchQueue(label: "com.huy.floatweb.airplay.diagnostics")
+              private let lock = NSLock()
+              private var started = false
+          
+              private var logURL: URL {
+                  FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                      .appendingPathComponent("FloatWeb-AirPlay-Diagnostics.log")
+              }
+          
+              func start() {
+                  lock.lock()
+                  let shouldStart = !started
+                  started = true
+                  lock.unlock()
+                  guard shouldStart else { return }
+          
+                  let center = NotificationCenter.default
+                  center.addObserver(self, selector: #selector(routeDidChange(_:)),
+                                     name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance())
+                  center.addObserver(self, selector: #selector(audioInterrupted(_:)),
+                                     name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
+                  center.addObserver(self, selector: #selector(mediaServicesChanged(_:)),
+                                     name: AVAudioSession.mediaServicesWereLostNotification, object: AVAudioSession.sharedInstance())
+                  center.addObserver(self, selector: #selector(mediaServicesChanged(_:)),
+                                     name: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance())
+                  center.addObserver(self, selector: #selector(appStateChanged(_:)),
+                                     name: UIApplication.willResignActiveNotification, object: nil)
+                  center.addObserver(self, selector: #selector(appStateChanged(_:)),
+                                     name: UIApplication.didBecomeActiveNotification, object: nil)
+                  center.addObserver(self, selector: #selector(appStateChanged(_:)),
+                                     name: UIApplication.didEnterBackgroundNotification, object: nil)
+                  center.addObserver(self, selector: #selector(appStateChanged(_:)),
+                                     name: UIApplication.willEnterForegroundNotification, object: nil)
+          
+                  record(event: "diagnostics.started")
+                  logSessionSnapshot(reason: "app_launch")
+              }
+          
+              func logSessionSnapshot(reason: String) {
+                  let session = AVAudioSession.sharedInstance()
+                  let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+                  record(event: "audio.route_snapshot", fields: [
+                      "reason": reason,
+                      "category": session.category.rawValue,
+                      "mode": session.mode.rawValue,
+                      "routeSharingPolicy": String(describing: session.routeSharingPolicy),
+                      "outputs": outputs.isEmpty ? "none" : outputs,
+                      "otherAudioPlaying": String(session.isOtherAudioPlaying),
+                      "sampleRate": String(session.sampleRate),
+                      "outputChannels": String(session.outputNumberOfChannels),
+                      "categoryOptions": String(session.categoryOptions.rawValue)
+                  ])
+              }
+          
+              func record(event: String, fields: [String: String] = [:]) {
+                  let formatter = ISO8601DateFormatter()
+                  let details = fields.keys.sorted().map { key in
+                      "\(key)=\(fields[key] ?? "")"
+                  }.joined(separator: " ")
+                  let line = "\(formatter.string(from: Date())) event=\(event) \(details)\n"
+                  NSLog("[FloatWebAirPlay] %@", line.trimmingCharacters(in: .newlines))
+          
+                  queue.async { [weak self] in
+                      guard let self else { return }
+                      let url = self.logURL
+                      let fileManager = FileManager.default
+                      if let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+                         let size = attributes[.size] as? NSNumber,
+                         size.intValue > 2 * 1024 * 1024 {
+                          try? fileManager.removeItem(at: url)
+                      }
+          
+                      guard let data = line.data(using: .utf8) else { return }
+                      if fileManager.fileExists(atPath: url.path), let handle = try? FileHandle(forWritingTo: url) {
+                          do {
+                              try handle.seekToEnd()
+                              try handle.write(contentsOf: data)
+                              try handle.close()
+                          } catch {
+                              try? handle.close()
+                          }
+                      } else {
+                          try? data.write(to: url, options: .atomic)
+                      }
+                  }
+              }
+          
+              func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+                  guard message.name == Self.messageName, let body = message.body as? [String: Any] else { return }
+                  let allowedKeys = [
+                      "event", "pageHost", "sourceHost", "tag", "paused", "muted", "readyState",
+                      "networkState", "currentTime", "duration", "videoWidth", "videoHeight",
+                      "wirelessTarget", "hasWirelessTarget", "errorCode", "visibility"
+                  ]
+                  var fields: [String: String] = [:]
+                  for key in allowedKeys {
+                      if let value = body[key], !(value is NSNull) {
+                          fields[key] = String(describing: value)
+                      }
+                  }
+                  record(event: "web.media", fields: fields)
+              }
+          
+              @objc private func routeDidChange(_ notification: Notification) {
+                  let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                  let reason = raw.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }
+                      .map { String(describing: $0) } ?? "unknown"
+                  record(event: "audio.route_change", fields: ["reason": reason])
+                  logSessionSnapshot(reason: "route_change")
+              }
+          
+              @objc private func audioInterrupted(_ notification: Notification) {
+                  let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                  let type = raw.flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
+                      .map { String(describing: $0) } ?? "unknown"
+                  let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                  record(event: "audio.interruption", fields: ["type": type, "options": String(optionsRaw)])
+                  logSessionSnapshot(reason: "interruption")
+              }
+          
+              @objc private func mediaServicesChanged(_ notification: Notification) {
+                  record(event: "audio.media_services", fields: ["notification": notification.name.rawValue])
+                  logSessionSnapshot(reason: "media_services_changed")
+              }
+          
+              @objc private func appStateChanged(_ notification: Notification) {
+                  record(event: "app.lifecycle", fields: ["state": notification.name.rawValue])
+                  logSessionSnapshot(reason: "app_lifecycle")
+              }
+          }
+          
+          SWIFT
           python3 - "$APP_ROOT" <<'PY'
           import sys
           from pathlib import Path
 
           root = Path(sys.argv[1])
-          source = Path("import Foundation\nimport AVFoundation\nimport WebKit\nimport UIKit\n\n/// Privacy-conscious diagnostics for WebKit media playback and AirPlay routing.\n/// The log omits full media URLs, query strings, page text, and account data.\nfinal class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {\n    static let shared = AirPlayDiagnostics()\n    static let messageName = \"floatwebAirPlayDiagnostics\"\n\n    static let mediaProbeScript = #\"\"\"\n    (() => {\n      const bridgeName = \"floatwebAirPlayDiagnostics\";\n      const emit = (eventName, element) => {\n        try {\n          const media = element && (element instanceof HTMLMediaElement);\n          const source = media ? (element.currentSrc || element.src || \"\") : \"\";\n          let sourceHost = \"\";\n          try { sourceHost = source ? new URL(source, location.href).hostname : location.hostname; }\n          catch (_) { sourceHost = location.hostname; }\n          const info = {\n            event: eventName,\n            pageHost: location.hostname,\n            sourceHost: sourceHost,\n            tag: media ? element.tagName.toLowerCase() : \"document\",\n            paused: media ? !!element.paused : null,\n            muted: media ? !!element.muted : null,\n            readyState: media ? element.readyState : null,\n            networkState: media ? element.networkState : null,\n            currentTime: media && Number.isFinite(element.currentTime) ? Math.round(element.currentTime * 10) / 10 : null,\n            duration: media && Number.isFinite(element.duration) ? Math.round(element.duration * 10) / 10 : null,\n            videoWidth: media && element instanceof HTMLVideoElement ? element.videoWidth : null,\n            videoHeight: media && element instanceof HTMLVideoElement ? element.videoHeight : null,\n            wirelessTarget: media && typeof element.webkitCurrentPlaybackTargetIsWireless === \"boolean\" ? element.webkitCurrentPlaybackTargetIsWireless : null,\n            hasWirelessTarget: media && typeof element.webkitHasWirelessPlaybackTarget === \"boolean\" ? element.webkitHasWirelessPlaybackTarget : null,\n            errorCode: media && element.error ? element.error.code : null,\n            visibility: document.visibilityState\n          };\n          window.webkit.messageHandlers[bridgeName].postMessage(info);\n        } catch (_) {}\n      };\n      const watch = element => {\n        if (!(element instanceof HTMLMediaElement) || element.dataset.floatwebAirPlayDiag === \"1\") return;\n        element.dataset.floatwebAirPlayDiag = \"1\";\n        const events = [\n          \"loadstart\", \"loadedmetadata\", \"loadeddata\", \"canplay\", \"play\", \"playing\",\n          \"pause\", \"waiting\", \"stalled\", \"suspend\", \"ended\", \"error\",\n          \"webkitcurrentplaybacktargetiswirelesschanged\", \"webkitpresentationmodechanged\"\n        ];\n        events.forEach(name => element.addEventListener(name, () => emit(name, element), { passive: true }));\n        emit(\"observed\", element);\n      };\n      const scan = root => {\n        if (!root) return;\n        if (root instanceof HTMLMediaElement) watch(root);\n        if (root.querySelectorAll) root.querySelectorAll(\"video,audio\").forEach(watch);\n      };\n      scan(document);\n      new MutationObserver(records => records.forEach(record => record.addedNodes.forEach(scan)))\n        .observe(document.documentElement || document, { childList: true, subtree: true });\n      document.addEventListener(\"visibilitychange\", () => emit(\"document.visibilitychange\", null), { passive: true });\n      document.addEventListener(\"fullscreenchange\", () => emit(\"document.fullscreenchange\", null), { passive: true });\n    })();\n    \"\"\"#\n\n    private let queue = DispatchQueue(label: \"com.huy.floatweb.airplay.diagnostics\")\n    private let lock = NSLock()\n    private var started = false\n\n    private var logURL: URL {\n        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]\n            .appendingPathComponent(\"FloatWeb-AirPlay-Diagnostics.log\")\n    }\n\n    func start() {\n        lock.lock()\n        let shouldStart = !started\n        started = true\n        lock.unlock()\n        guard shouldStart else { return }\n\n        let center = NotificationCenter.default\n        center.addObserver(self, selector: #selector(routeDidChange(_:)),\n                           name: AVAudioSession.routeChangeNotification, object: AVAudioSession.sharedInstance())\n        center.addObserver(self, selector: #selector(audioInterrupted(_:)),\n                           name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())\n        center.addObserver(self, selector: #selector(mediaServicesChanged(_:)),\n                           name: AVAudioSession.mediaServicesWereLostNotification, object: AVAudioSession.sharedInstance())\n        center.addObserver(self, selector: #selector(mediaServicesChanged(_:)),\n                           name: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance())\n        center.addObserver(self, selector: #selector(appStateChanged(_:)),\n                           name: UIApplication.willResignActiveNotification, object: nil)\n        center.addObserver(self, selector: #selector(appStateChanged(_:)),\n                           name: UIApplication.didBecomeActiveNotification, object: nil)\n        center.addObserver(self, selector: #selector(appStateChanged(_:)),\n                           name: UIApplication.didEnterBackgroundNotification, object: nil)\n        center.addObserver(self, selector: #selector(appStateChanged(_:)),\n                           name: UIApplication.willEnterForegroundNotification, object: nil)\n\n        record(event: \"diagnostics.started\")\n        logSessionSnapshot(reason: \"app_launch\")\n    }\n\n    func logSessionSnapshot(reason: String) {\n        let session = AVAudioSession.sharedInstance()\n        let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: \",\")\n        record(event: \"audio.route_snapshot\", fields: [\n            \"reason\": reason,\n            \"category\": session.category.rawValue,\n            \"mode\": session.mode.rawValue,\n            \"routeSharingPolicy\": String(describing: session.routeSharingPolicy),\n            \"outputs\": outputs.isEmpty ? \"none\" : outputs,\n            \"otherAudioPlaying\": String(session.isOtherAudioPlaying),\n            \"sampleRate\": String(session.sampleRate),\n            \"outputChannels\": String(session.outputNumberOfChannels),\n            \"categoryOptions\": String(session.categoryOptions.rawValue)\n        ])\n    }\n\n    func record(event: String, fields: [String: String] = [:]) {\n        let formatter = ISO8601DateFormatter()\n        let details = fields.keys.sorted().map { key in\n            \"(key)=(fields[key] ?? \"\")\"\n        }.joined(separator: \" \")\n        let line = \"(formatter.string(from: Date())) event=(event) (details)\\n\"\n        NSLog(\"[FloatWebAirPlay] %@\", line.trimmingCharacters(in: .newlines))\n\n        queue.async { [weak self] in\n            guard let self else { return }\n            let url = self.logURL\n            let fm = FileManager.default\n            if let attrs = try? fm.attributesOfItem(atPath: url.path),\n               let size = attrs[.size] as? NSNumber, size.intValue > 2 * 1024 * 1024 {\n                try? fm.removeItem(at: url)\n            }\n            guard let data = line.data(using: .utf8) else { return }\n            if fm.fileExists(atPath: url.path), let handle = try? FileHandle(forWritingTo: url) {\n                do {\n                    try handle.seekToEnd()\n                    try handle.write(contentsOf: data)\n                    try handle.close()\n                } catch {\n                    try? handle.close()\n                }\n            } else {\n                try? data.write(to: url, options: .atomic)\n            }\n        }\n    }\n\n    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {\n        guard message.name == Self.messageName, let body = message.body as? [String: Any] else { return }\n        let allowedKeys = [\n            \"event\", \"pageHost\", \"sourceHost\", \"tag\", \"paused\", \"muted\", \"readyState\",\n            \"networkState\", \"currentTime\", \"duration\", \"videoWidth\", \"videoHeight\",\n            \"wirelessTarget\", \"hasWirelessTarget\", \"errorCode\", \"visibility\"\n        ]\n        var fields: [String: String] = [:]\n        for key in allowedKeys {\n            if let value = body[key], !(value is NSNull) {\n                fields[key] = String(describing: value)\n            }\n        }\n        record(event: \"web.media\", fields: fields)\n    }\n\n    @objc private func routeDidChange(_ notification: Notification) {\n        let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt\n        let reason = raw.flatMap { AVAudioSession.RouteChangeReason(rawValue: $0) }\n            .map { String(describing: $0) } ?? \"unknown\"\n        record(event: \"audio.route_change\", fields: [\"reason\": reason])\n        logSessionSnapshot(reason: \"route_change\")\n    }\n\n    @objc private func audioInterrupted(_ notification: Notification) {\n        let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt\n        let type = raw.flatMap { AVAudioSession.InterruptionType(rawValue: $0) }\n            .map { String(describing: $0) } ?? \"unknown\"\n        let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0\n        record(event: \"audio.interruption\", fields: [\"type\": type, \"options\": String(optionsRaw)])\n        logSessionSnapshot(reason: \"interruption\")\n    }\n\n    @objc private func mediaServicesChanged(_ notification: Notification) {\n        record(event: \"audio.media_services\", fields: [\"notification\": notification.name.rawValue])\n        logSessionSnapshot(reason: \"media_services_changed\")\n    }\n\n    @objc private func appStateChanged(_ notification: Notification) {\n        record(event: \"app.lifecycle\", fields: [\"state\": notification.name.rawValue])\n        logSessionSnapshot(reason: \"app_lifecycle\")\n    }\n}\n")
           target_dir = root / "Sources/FloatWebApp"
-          target_dir.mkdir(parents=True, exist_ok=True)
-          (target_dir / "AirPlayDiagnostics.swift").write_text(source.read_text())
 
           app_delegate = target_dir / "AppDelegate.swift"
           app = app_delegate.read_text()
@@ -142,15 +311,15 @@ jobs:
           if "AirPlayDiagnostics.shared.start()" not in app:
               app = app.replace(anchor, anchor + "\n        AirPlayDiagnostics.shared.start()", 1)
           active = "            try session.setActive(true)"
-          if active in app and "logSessionSnapshot(reason: \"media_session_configured\")" not in app:
-              app = app.replace(active, active + "\n            AirPlayDiagnostics.shared.logSessionSnapshot(reason: \"media_session_configured\")", 1)
+          if active in app and 'logSessionSnapshot(reason: "media_session_configured")' not in app:
+              app = app.replace(active, active + '\n            AirPlayDiagnostics.shared.logSessionSnapshot(reason: "media_session_configured")', 1)
           failed = '            NSLog("FloatWeb audio session setup failed: %@", error.localizedDescription)'
           if failed in app and 'record(event: "audio.session_setup_failed"' not in app:
               app = app.replace(failed, failed + '\n            AirPlayDiagnostics.shared.record(event: "audio.session_setup_failed", fields: ["error": error.localizedDescription])', 1)
           app_delegate.write_text(app)
 
           browser = target_dir / "BrowserViewController.swift"
-          text = browser.read_text()
+          browser_source = browser.read_text()
           anchor = "            configuration.userContentController = controller"
           hook = """            configuration.userContentController = controller
             controller.add(AirPlayDiagnostics.shared, name: AirPlayDiagnostics.messageName)
@@ -159,58 +328,12 @@ jobs:
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: false
             ))"""
-          if anchor not in text:
+          if anchor not in browser_source:
               raise SystemExit("Could not locate WKUserContentController setup in BrowserViewController")
-          if "AirPlayDiagnostics.mediaProbeScript" not in text:
-              text = text.replace(anchor, hook, 1)
-          browser.write_text(text)
+          if "AirPlayDiagnostics.mediaProbeScript" not in browser_source:
+              browser_source = browser_source.replace(anchor, hook, 1)
+          browser.write_text(browser_source)
           print("Installed persistent AirPlay and WebKit media diagnostics.")
-          PY
-
-      - name: Inspect external media playback implementation
-        shell: bash
-        run: |
-          set -euo pipefail
-          APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
-          python3 - "$APP_ROOT" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
-
-          root = Path(sys.argv[1])
-          patterns = re.compile(
-              r"AirPlay|AVRoutePickerView|AVPlayer|AVPlayerViewController|"
-              r"allowsAirPlay|externalPlayback|usesExternalPlayback|"
-              r"allowsInlineMediaPlayback|WKWebView|AVAudioSession|"
-              r"videoPlaybackRequiresUserAction|mediaTypesRequiringUserAction|AVInitialRouteSharingPolicy|LongFormVideo",
-              re.I,
-          )
-          files = list(root.rglob("*.swift")) + list(root.rglob("*.plist")) + list(root.rglob("*.entitlements"))
-          print(f"Scanning {len(files)} Swift/config files for AirPlay and media routing.")
-          emitted = 0
-          for path in files:
-              try:
-                  lines = path.read_text(errors="replace").splitlines()
-              except OSError:
-                  continue
-              hits = [i for i, line in enumerate(lines) if patterns.search(line)]
-              if not hits:
-                  continue
-              print(f"\n===== {path.relative_to(root)} ({len(hits)} matches) =====")
-              selected = set()
-              for i in hits:
-                  selected.update(range(max(0, i-4), min(len(lines), i+5)))
-              previous = -2
-              for i in sorted(selected):
-                  if i > previous + 1:
-                      print("...")
-                  print(f"{i+1}: {lines[i][:300]}")
-                  previous = i
-                  emitted += 1
-                  if emitted >= 650:
-                      print("\n[truncated at 650 context lines]")
-                      raise SystemExit(0)
-          print(f"\nInspection complete; emitted {emitted} context lines.")
           PY
 
       - name: Install FloatWeb app icon
@@ -224,7 +347,7 @@ jobs:
           fi
           ICON_SET="$ASSET_CATALOG/AppIcon.appiconset"
           mkdir -p "$ICON_SET"
-          base64 -D -i branding/FloatWebIcon.jpg.b64 -o "$RUNNER_TEMP/FloatWebIcon.jpg" > "$RUNNER_TEMP/FloatWebIcon.jpg"
+          base64 -D -i branding/FloatWebIcon.jpg.b64 -o "$RUNNER_TEMP/FloatWebIcon.jpg"
           sips -s format png -z 1024 1024 "$RUNNER_TEMP/FloatWebIcon.jpg" --out "$ICON_SET/AppIcon.png" >/dev/null
           cat > "$ICON_SET/Contents.json" <<'JSON'
           {
