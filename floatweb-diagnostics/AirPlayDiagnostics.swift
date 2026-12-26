@@ -54,6 +54,12 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             videoWidth: media && element instanceof HTMLVideoElement ? element.videoWidth : null,
             videoHeight: media && element instanceof HTMLVideoElement ? element.videoHeight : null,
             wirelessTarget: media && typeof element.webkitCurrentPlaybackTargetIsWireless === "boolean" ? element.webkitCurrentPlaybackTargetIsWireless : null,
+            wirelessVideoPlaybackDisabled: media && element instanceof HTMLVideoElement && typeof element.webkitWirelessVideoPlaybackDisabled === "boolean" ? element.webkitWirelessVideoPlaybackDisabled : null,
+            disableRemotePlayback: media && element instanceof HTMLVideoElement ? !!element.disableRemotePlayback : null,
+            airplayAttribute: media && element instanceof HTMLVideoElement ? (element.getAttribute("x-webkit-airplay") || element.getAttribute("airplay") || "unset") : null,
+            controlsList: media && element instanceof HTMLVideoElement && element.controlsList ? Array.from(element.controlsList).join(",") : null,
+            currentSrcKind: media && element instanceof HTMLVideoElement ? (() => { const value = element.currentSrc || element.src || ""; if (!value) return "empty"; try { return new URL(value, location.href).protocol.replace(":", ""); } catch (_) { return "unparseable"; } })() : null,
+            playbackPickerAvailable: media && element instanceof HTMLVideoElement ? typeof element.webkitShowPlaybackTargetPicker === "function" : null,
             hasWirelessTarget: media && typeof element.webkitHasWirelessPlaybackTarget === "boolean" ? element.webkitHasWirelessPlaybackTarget : null,
             errorCode: media && element.error ? element.error.code : null,
             visibility: document.visibilityState
@@ -241,7 +247,8 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
         let allowedKeys = [
             "event", "pageHost", "sourceHost", "tag", "paused", "muted", "readyState",
             "networkState", "currentTime", "duration", "videoWidth", "videoHeight",
-            "wirelessTarget", "hasWirelessTarget", "playbackTargetAvailability",
+            "wirelessTarget", "wirelessVideoPlaybackDisabled", "disableRemotePlayback", "airplayAttribute",
+            "controlsList", "currentSrcKind", "playbackPickerAvailable", "hasWirelessTarget", "playbackTargetAvailability",
             "mediaID", "isVisible", "inViewport", "boxWidth", "boxHeight",
             "trustedGesture", "userActivation", "targetAvailability",
             "errorCode", "visibility"
