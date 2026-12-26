@@ -638,7 +638,7 @@ jobs:
           elif new_clear_marker not in source:
               raise SystemExit("Could not locate the log-clear marker.")
 
-          button_script = r"""
+          button_script = chr(10).join(line[2:] if line.startswith("  ") else line for line in button_script.strip().splitlines()) + chr(10)
                 const installDiagnosticsButton = () => {
                   if (window.top !== window || window.__floatWebDiagnosticsButtonInstalled) return;
                   if (!document.documentElement) {
@@ -668,9 +668,9 @@ jobs:
                 };
                 installDiagnosticsButton();
           """
-          button_script = "\\n".join(line[2:] if line.startswith("  ") else line for line in button_script.strip("\\n").splitlines()) + "\\n"
+          button_script = chr(10).join(line[2:] if line.startswith("  ") else line for line in button_script.strip().splitlines()) + chr(10)
 
-          probe_anchor = '      document.addEventListener("fullscreenchange", () => emit("document.fullscreenchange", null), { passive: true });\\n'
+          probe_anchor = '      document.addEventListener("fullscreenchange", () => emit("document.fullscreenchange", null), { passive: true });' + chr(10)
           if "floatWebDiagnosticsButtonInstalled" not in source:
               if probe_anchor not in source:
                   raise SystemExit("Could not locate the media-probe script insertion point.")
@@ -679,14 +679,14 @@ jobs:
           else:
               print("Add visible AirPlay diagnostics button: already installed")
 
-          handler_anchor = '        guard message.name == Self.messageName, let body = message.body as? [String: Any] else { return }\\n'
+          handler_anchor = '        guard message.name == Self.messageName, let body = message.body as? [String: Any] else { return }' + chr(10)
           handler_addition = (
               handler_anchor +
-              '        if body["command"] as? String == "openLogs" {\\n'
-              '            record(event: "diagnostics.viewer.open_requested")\\n'
-              '            presentLogViewer()\\n'
-              '            return\\n'
-              '        }\\n'
+              '        if body["command"] as? String == "openLogs" {' + chr(10) +
+              '            record(event: "diagnostics.viewer.open_requested")' + chr(10) +
+              '            presentLogViewer()' + chr(10) +
+              '            return' + chr(10) +
+              '        }' + chr(10)
           )
           replace_once(handler_anchor, handler_addition, "Connect the visible log button to native viewer")
 
@@ -732,7 +732,7 @@ jobs:
           }
 
           """
-          route_anchor = "    @objc private func routeDidChange(_ notification: Notification) {\\n"
+          route_anchor = "    @objc private func routeDidChange(_ notification: Notification) {" + chr(10)
           replace_once(route_anchor, viewer_methods + route_anchor, "Add native log viewer presenter")
 
           path.write_text(source)
