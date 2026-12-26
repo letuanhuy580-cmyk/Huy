@@ -115,7 +115,7 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
       const callSiteSummary = () => {
         try {
           const stack = String(new Error().stack || "").split("\n");
-          for (const frame of stack.slice(3)) {
+          for (const frame of stack.slice(4)) {
             const match = frame.match(/(?:blob:)?https?:\/\/([^\/\s):]+)[^)\s]*?:(\d+):(\d+)/);
             if (match) {
               return {
