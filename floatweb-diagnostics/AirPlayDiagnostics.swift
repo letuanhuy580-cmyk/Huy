@@ -114,9 +114,9 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
       const policyAttributeName = "disableremoteplayback";
       const callSiteSummary = () => {
         try {
-          const stack = String(new Error().stack || "").split("\\n");
+          const stack = String(new Error().stack || "").split("\n");
           for (const frame of stack.slice(3)) {
-            const match = frame.match(/(?:blob:)?https?:\\/\\/([^/\\s):]+)[^)\\s]*?:(\\d+):(\\d+)/);
+            const match = frame.match(/(?:blob:)?https?:\/\/([^\/\s):]+)[^)\s]*?:(\d+):(\d+)/);
             if (match) {
               return {
                 callSiteHost: match[1].slice(0, 100),
