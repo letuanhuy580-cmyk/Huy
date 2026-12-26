@@ -161,7 +161,7 @@ jobs:
           replace_once(
               "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n",
               "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n"
-              "        routePicker.prioritizesVideoDevices = true\\n"
+              "        routePicker.prioritizesVideoDevices = true\n"
               "        configureButton(videoAirPlayButton, symbol: \"airplayvideo\", title: \"Truyền video qua AirPlay\", action: #selector(requestVideoAirPlay))\n",
               "Configure video AirPlay toolbar button"
           )
