@@ -65,14 +65,18 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             playbackPickerAvailable: media && element instanceof HTMLVideoElement ? typeof element.webkitShowPlaybackTargetPicker === "function" : null,
             hasWirelessTarget: media && typeof element.webkitHasWirelessPlaybackTarget === "boolean" ? element.webkitHasWirelessPlaybackTarget : null,
             errorCode: media && element.error ? element.error.code : null,
-            visibility: document.visibilityState
+            visibility: document.visibilityState,
+            presentationMode: media && element instanceof HTMLVideoElement && typeof element.webkitPresentationMode === "string" ? element.webkitPresentationMode : null
           };
           if (extra && typeof extra === "object") {
             const allowedExtraKeys = [
               "attributeName", "oldAttributePresent", "newAttributePresent",
               "changeMethod", "requestedDisabled", "callSiteHost",
               "callSiteLine", "callSiteColumn", "attributeMethodsInstalled",
-              "propertySetterInstalled", "initialRemotePlaybackPolicy"
+              "propertySetterInstalled", "initialRemotePlaybackPolicy",
+              "htmlInsertionMethod", "htmlContainsVideo", "htmlContainsRemotePolicy",
+              "insertionMethod", "nodeName", "policySource", "createdVideoCount",
+              "disabledVideoCount", "presentationMode"
             ];
             allowedExtraKeys.forEach(key => {
               if (!Object.prototype.hasOwnProperty.call(extra, key)) return;
@@ -139,33 +143,112 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
           callSiteColumn: site.callSiteColumn
         });
       };
+      const collectVideos = root => {
+        const videos = [];
+        if (!root) return videos;
+        try {
+          if (root instanceof HTMLVideoElement) videos.push(root);
+          if (root.querySelectorAll) root.querySelectorAll("video").forEach(video => videos.push(video));
+          if (root instanceof HTMLTemplateElement && root.content) {
+            root.content.querySelectorAll("video").forEach(video => videos.push(video));
+          }
+        } catch (_) {}
+        return Array.from(new Set(videos));
+      };
+      const reportedPolicyInsertions = new WeakSet();
+      const reportPolicyVideoInsertion = (video, method, siteOverride = null) => {
+        if (!(video instanceof HTMLVideoElement) || !video.hasAttribute(policyAttributeName)) return;
+        if (reportedPolicyInsertions.has(video)) return;
+        reportedPolicyInsertions.add(video);
+        watch(video);
+        const site = siteOverride || callSiteSummary();
+        emit("video.subtree_inserted_with_remote_policy", video, null, {
+          insertionMethod: method,
+          nodeName: "VIDEO",
+          policySource: "present_when_subtree_inserted",
+          callSiteHost: site.callSiteHost,
+          callSiteLine: site.callSiteLine,
+          callSiteColumn: site.callSiteColumn
+        });
+      };
+      const inspectHTMLInput = (method, value) => {
+        if (typeof value !== "string") return;
+        const hasVideo = /<\s*video\b/i.test(value);
+        if (!hasVideo) return;
+        const hasRemotePolicy = /\bdisable[\s_-]*remote[\s_-]*playback\b/i.test(value);
+        const site = callSiteSummary();
+        emit("video.html_insertion_trace", null, null, {
+          htmlInsertionMethod: method,
+          htmlContainsVideo: true,
+          htmlContainsRemotePolicy: hasRemotePolicy,
+          policySource: hasRemotePolicy ? "html_string_contains_remote_policy_token" : "html_string_contains_video",
+          callSiteHost: site.callSiteHost,
+          callSiteLine: site.callSiteLine,
+          callSiteColumn: site.callSiteColumn
+        });
+      };
       const installAttributeWriteTracer = () => {
-        let installed = 0;
-        const wrapMethod = (prototype, methodName, nameIndex, normalizeName) => {
+        let attributeMethodsInstalled = 0;
+        let htmlInsertionMethodsInstalled = 0;
+        let parserMethodsInstalled = 0;
+        let nodeInsertionMethodsInstalled = 0;
+        let videoCreationMethodsInstalled = 0;
+        let htmlSetterMethodsInstalled = 0;
+
+        const wrapMethod = (prototype, methodName, group, handler) => {
           try {
+            if (!prototype) return false;
             const descriptor = Object.getOwnPropertyDescriptor(prototype, methodName);
-            if (!descriptor || typeof descriptor.value !== "function" || !descriptor.writable) return;
-            if (descriptor.value.__floatWebPolicyTrace === true) { installed++; return; }
+            if (!descriptor || typeof descriptor.value !== "function" || !descriptor.writable) return false;
+            if (descriptor.value.__floatWebPolicyTrace === true) return true;
             const original = descriptor.value;
             const wrapped = function(...args) {
-              const rawName = args[nameIndex];
-              const relevant = typeof rawName === "string" &&
-                normalizeName(rawName) === policyAttributeName &&
-                this instanceof HTMLVideoElement;
               const result = Reflect.apply(original, this, args);
-              if (relevant) reportPolicyWrite(this, methodName);
+              try { handler.call(this, args, result); } catch (_) {}
               return result;
             };
             Object.defineProperty(wrapped, "__floatWebPolicyTrace", { value: true });
             Object.defineProperty(prototype, methodName, { ...descriptor, value: wrapped });
-            installed++;
-          } catch (_) {}
+            if (group === "html") htmlInsertionMethodsInstalled++;
+            else if (group === "parser") parserMethodsInstalled++;
+            else if (group === "insertion") nodeInsertionMethodsInstalled++;
+            else if (group === "creation") videoCreationMethodsInstalled++;
+            return true;
+          } catch (_) { return false; }
         };
-        wrapMethod(Element.prototype, "setAttribute", 0, value => value.toLowerCase());
-        wrapMethod(Element.prototype, "removeAttribute", 0, value => value.toLowerCase());
-        wrapMethod(Element.prototype, "toggleAttribute", 0, value => value.toLowerCase());
-        wrapMethod(Element.prototype, "setAttributeNS", 1, value => value.split(":").pop().toLowerCase());
-        wrapMethod(Element.prototype, "removeAttributeNS", 1, value => value.toLowerCase());
+        const wrapSetter = (prototype, propertyName, group, handler) => {
+          try {
+            if (!prototype) return false;
+            const descriptor = Object.getOwnPropertyDescriptor(prototype, propertyName);
+            if (!descriptor || typeof descriptor.set !== "function" || !descriptor.configurable) return false;
+            if (descriptor.set.__floatWebPolicyTrace === true) return true;
+            const originalSetter = descriptor.set;
+            const wrappedSetter = function(value) {
+              Reflect.apply(originalSetter, this, [value]);
+              try { handler.call(this, value); } catch (_) {}
+            };
+            Object.defineProperty(wrappedSetter, "__floatWebPolicyTrace", { value: true });
+            Object.defineProperty(prototype, propertyName, { ...descriptor, set: wrappedSetter });
+            if (group === "html") htmlSetterMethodsInstalled++;
+            return true;
+          } catch (_) { return false; }
+        };
+
+        const wrapAttributeMethod = (prototype, methodName, nameIndex, normalizeName) => {
+          const installed = wrapMethod(prototype, methodName, "attribute", function(args) {
+            const rawName = args[nameIndex];
+            const relevant = typeof rawName === "string" &&
+              normalizeName(rawName) === policyAttributeName &&
+              this instanceof HTMLVideoElement;
+            if (relevant) reportPolicyWrite(this, methodName);
+          });
+          if (installed) attributeMethodsInstalled++;
+        };
+        wrapAttributeMethod(Element.prototype, "setAttribute", 0, value => value.toLowerCase());
+        wrapAttributeMethod(Element.prototype, "removeAttribute", 0, value => value.toLowerCase());
+        wrapAttributeMethod(Element.prototype, "toggleAttribute", 0, value => value.toLowerCase());
+        wrapAttributeMethod(Element.prototype, "setAttributeNS", 1, value => value.split(":").pop().toLowerCase());
+        wrapAttributeMethod(Element.prototype, "removeAttributeNS", 1, value => value.toLowerCase());
 
         let propertySetterInstalled = false;
         try {
@@ -174,21 +257,106 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             const descriptor = Object.getOwnPropertyDescriptor(prototype, "disableRemotePlayback");
             if (descriptor && typeof descriptor.set === "function" && descriptor.configurable) {
               const originalSetter = descriptor.set;
+              const wrappedSetter = function(value) {
+                Reflect.apply(originalSetter, this, [value]);
+                if (this instanceof HTMLVideoElement) reportPolicyWrite(this, "disableRemotePlayback.setter");
+              };
+              Object.defineProperty(wrappedSetter, "__floatWebPolicyTrace", { value: true });
               Object.defineProperty(prototype, "disableRemotePlayback", {
                 ...descriptor,
-                set(value) {
-                  Reflect.apply(originalSetter, this, [value]);
-                  if (this instanceof HTMLVideoElement) reportPolicyWrite(this, "disableRemotePlayback.setter");
-                }
+                set: wrappedSetter
               });
               propertySetterInstalled = true;
             }
             prototype = Object.getPrototypeOf(prototype);
           }
         } catch (_) {}
+
+        // Inspect HTML strings without retaining or logging their contents.
+        wrapSetter(Element.prototype, "innerHTML", "html", function(value) {
+          inspectHTMLInput("Element.innerHTML", value);
+        });
+        wrapSetter(Element.prototype, "outerHTML", "html", function(value) {
+          inspectHTMLInput("Element.outerHTML", value);
+        });
+        wrapMethod(Element.prototype, "insertAdjacentHTML", "html", function(args) {
+          inspectHTMLInput("Element.insertAdjacentHTML", args[1]);
+        });
+
+        // Parser APIs can create detached videos before they enter the observed document.
+        wrapMethod(DOMParser.prototype, "parseFromString", "parser", function(args) {
+          inspectHTMLInput("DOMParser.parseFromString", args[0]);
+        });
+        wrapMethod(Range.prototype, "createContextualFragment", "parser", function(args) {
+          inspectHTMLInput("Range.createContextualFragment", args[0]);
+        });
+        wrapMethod(Document.prototype, "write", "parser", function(args) {
+          inspectHTMLInput("Document.write", args.join(""));
+        });
+        wrapMethod(Document.prototype, "writeln", "parser", function(args) {
+          inspectHTMLInput("Document.writeln", args.join(""));
+        });
+
+        // Watch video elements at creation time, before page code sets remote-playback policy.
+        const wrapVideoCreation = (methodName, tagIndex) => {
+          wrapMethod(Document.prototype, methodName, "creation", function(args, result) {
+            const tag = String(args[tagIndex] || "").toLowerCase().split(":").pop();
+            if (tag === "video" && result instanceof HTMLVideoElement) {
+              watch(result);
+              const site = callSiteSummary();
+              emit("video.element_created", result, null, {
+                changeMethod: methodName,
+                policySource: "created_before_page_configuration",
+                callSiteHost: site.callSiteHost,
+                callSiteLine: site.callSiteLine,
+                callSiteColumn: site.callSiteColumn
+              });
+            }
+          });
+        };
+        wrapVideoCreation("createElement", 0);
+        wrapVideoCreation("createElementNS", 1);
+
+        // Catch insertion of already-configured videos, including fragments from detached parsers.
+        const wrapNodeInsertion = (methodName, childIndexes) => {
+          wrapMethod(Node.prototype, methodName, "insertion", function(args) {
+            const candidates = [];
+            childIndexes.forEach(index => candidates.push(...collectVideos(args[index])));
+            const uniqueCandidates = Array.from(new Set(candidates));
+            uniqueCandidates.forEach(video => reportPolicyVideoInsertion(video, "Node." + methodName));
+          });
+        };
+        wrapNodeInsertion("appendChild", [0]);
+        wrapNodeInsertion("insertBefore", [0]);
+        wrapNodeInsertion("replaceChild", [0]);
+
+        wrapMethod(Node.prototype, "cloneNode", "insertion", function(args, result) {
+          if (result instanceof HTMLVideoElement) {
+            watch(result);
+            if (result.hasAttribute(policyAttributeName)) {
+              const site = callSiteSummary();
+              emit("video.element_cloned_with_remote_policy", result, null, {
+                insertionMethod: "Node.cloneNode",
+                nodeName: "VIDEO",
+                policySource: "cloned_with_remote_policy",
+                callSiteHost: site.callSiteHost,
+                callSiteLine: site.callSiteLine,
+                callSiteColumn: site.callSiteColumn
+              });
+            }
+          } else {
+            collectVideos(result).forEach(video => reportPolicyVideoInsertion(video, "Node.cloneNode"));
+          }
+        });
+
         emit("diagnostics.remote_playback_tracing_ready", null, null, {
-          attributeMethodsInstalled: installed,
-          propertySetterInstalled: propertySetterInstalled
+          attributeMethodsInstalled: attributeMethodsInstalled,
+          propertySetterInstalled: propertySetterInstalled,
+          htmlInsertionMethodsInstalled: htmlInsertionMethodsInstalled,
+          htmlSetterMethodsInstalled: htmlSetterMethodsInstalled,
+          parserMethodsInstalled: parserMethodsInstalled,
+          nodeInsertionMethodsInstalled: nodeInsertionMethodsInstalled,
+          videoCreationMethodsInstalled: videoCreationMethodsInstalled
         });
       };
       installAttributeWriteTracer();
@@ -207,7 +375,10 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
               changeMethod: "mutation_observer_unattributed"
             });
           } else if (record.type === "childList") {
-            record.addedNodes.forEach(scan);
+            record.addedNodes.forEach(node => {
+              scan(node);
+              collectVideos(node).forEach(video => reportPolicyVideoInsertion(video, "MutationObserver.childList"));
+            });
           }
         });
       });
@@ -391,7 +562,12 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             "trustedGesture", "userActivation", "targetAvailability",
             "errorCode", "visibility",
             "changeMethod", "requestedDisabled", "callSiteHost", "callSiteLine", "callSiteColumn",
-            "attributeMethodsInstalled", "propertySetterInstalled", "initialRemotePlaybackPolicy"
+            "attributeMethodsInstalled", "propertySetterInstalled", "initialRemotePlaybackPolicy",
+            "htmlInsertionMethod", "htmlContainsVideo", "htmlContainsRemotePolicy",
+            "insertionMethod", "nodeName", "policySource", "createdVideoCount",
+            "disabledVideoCount", "presentationMode", "htmlInsertionMethodsInstalled",
+            "htmlSetterMethodsInstalled", "parserMethodsInstalled", "nodeInsertionMethodsInstalled",
+            "videoCreationMethodsInstalled"
         ]
         var fields: [String: String] = [:]
         for key in allowedKeys {
@@ -415,7 +591,17 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
         let type = raw.flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
             .map { String(describing: $0) } ?? "unknown"
         let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-        record(event: "audio.interruption", fields: ["type": type, "options": String(optionsRaw)])
+        let phase = "unknown"
+        if let raw {
+            phase = AVAudioSession.InterruptionType(rawValue: raw) == .began ? "began" : "ended"
+        }
+        let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+        record(event: "audio.interruption", fields: [
+            "type": type,
+            "phase": phase,
+            "options": String(optionsRaw),
+            "shouldResume": String(options.contains(.shouldResume))
+        ])
         logSessionSnapshot(reason: "interruption")
     }
 
