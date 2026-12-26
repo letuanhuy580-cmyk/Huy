@@ -389,7 +389,9 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             "testMode", "testStatus", "trustedGesture", "userActivation", "targetAvailability",
             "mediaID", "isVisible", "inViewport", "boxWidth", "boxHeight",
             "trustedGesture", "userActivation", "targetAvailability",
-            "errorCode", "visibility"
+            "errorCode", "visibility",
+            "changeMethod", "requestedDisabled", "callSiteHost", "callSiteLine", "callSiteColumn",
+            "attributeMethodsInstalled", "propertySetterInstalled", "initialRemotePlaybackPolicy"
         ]
         var fields: [String: String] = [:]
         for key in allowedKeys {
