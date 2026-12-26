@@ -383,7 +383,7 @@ jobs:
 
             const host = document.createElement("div");
             host.id = "floatweb-video-airplay-control";
-            host.style.cssText = "position:fixed;z-index:2147483647;display:none;pointer-events:none;";
+            host.style.cssText = "position:fixed;z-index:2147483647;display:none;pointer-events:auto;width:104px;height:46px;touch-action:manipulation;";
             const shadow = host.attachShadow({ mode: "closed" });
             const style = document.createElement("style");
             style.textContent = "button{all:initial;box-sizing:border-box;pointer-events:auto;display:flex;align-items:center;gap:7px;min-height:42px;padding:0 13px;border-radius:22px;color:white;background:rgba(18,24,38,.92);border:1px solid rgba(255,255,255,.42);box-shadow:0 3px 14px rgba(0,0,0,.42);font:600 13px -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}button:active{transform:scale(.96);background:rgba(35,89,170,.96)}button svg{width:17px;height:17px;flex:none}button.pulse{outline:3px solid rgba(82,170,255,.95);outline-offset:3px}";
@@ -460,6 +460,13 @@ jobs:
               window.setInterval(positionControl, 500);
             };
 
+            button.addEventListener("pointerdown", event => {
+              const video = positionControl() || chooseVideo();
+              report("page.video_airplay.control_pointerdown", video, {
+                trustedGesture: !!event.isTrusted,
+                pointerType: event.pointerType || "unknown"
+              });
+            }, { passive: true });
             button.addEventListener("click", event => {
               event.preventDefault();
               event.stopPropagation();
