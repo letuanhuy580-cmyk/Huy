@@ -13,7 +13,7 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
     (() => {
       const bridgeName = "floatwebAirPlayDiagnostics";
       let nextMediaID = 0;
-      const emit = (eventName, element, mediaEvent = null) => {
+      const emit = (eventName, element, mediaEvent = null, extra = null) => {
         try {
           const media = element && (element instanceof HTMLMediaElement);
           const source = media ? (element.currentSrc || element.src || "") : "";
@@ -67,6 +67,22 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             errorCode: media && element.error ? element.error.code : null,
             visibility: document.visibilityState
           };
+          if (extra && typeof extra === "object") {
+            const allowedExtraKeys = [
+              "attributeName", "oldAttributePresent", "newAttributePresent",
+              "changeMethod", "requestedDisabled", "callSiteHost",
+              "callSiteLine", "callSiteColumn", "attributeMethodsInstalled",
+              "propertySetterInstalled", "initialRemotePlaybackPolicy"
+            ];
+            allowedExtraKeys.forEach(key => {
+              if (!Object.prototype.hasOwnProperty.call(extra, key)) return;
+              const value = extra[key];
+              if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value)) ||
+                  (typeof value === "string" && value.length <= 100)) {
+                info[key] = value;
+              }
+            });
+          }
           window.webkit.messageHandlers[bridgeName].postMessage(info);
         } catch (_) {}
       };
@@ -80,13 +96,103 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
           "webkitcurrentplaybacktargetiswirelesschanged", "webkitpresentationmodechanged"
         ];
         events.forEach(name => element.addEventListener(name, event => emit(name, element, event), { passive: true }));
-        emit("observed", element);
+        const initialRemotePlaybackPolicy = element instanceof HTMLVideoElement
+          ? (element.hasAttribute("disableremoteplayback") ? "disabled_at_first_observation" : "not_disabled_at_first_observation")
+          : "not_video";
+        emit("observed", element, null, {
+          initialRemotePlaybackPolicy: initialRemotePlaybackPolicy
+        });
       };
       const scan = root => {
         if (!root) return;
         if (root instanceof HTMLMediaElement) watch(root);
         if (root.querySelectorAll) root.querySelectorAll("video,audio").forEach(watch);
       };
+      // Trace the origin of disableremoteplayback writes without changing the
+      // effective value or allowing remote playback. Only host + line/column are logged;
+      // full script URLs, query strings, stack traces and attribute values are never stored.
+      const policyAttributeName = "disableremoteplayback";
+      const callSiteSummary = () => {
+        try {
+          const stack = String(new Error().stack || "").split("\\n");
+          for (const frame of stack.slice(3)) {
+            const match = frame.match(/(?:blob:)?https?:\\/\\/([^/\\s):]+)[^)\\s]*?:(\\d+):(\\d+)/);
+            if (match) {
+              return {
+                callSiteHost: match[1].slice(0, 100),
+                callSiteLine: Number(match[2]),
+                callSiteColumn: Number(match[3])
+              };
+            }
+          }
+        } catch (_) {}
+        return { callSiteHost: "unavailable", callSiteLine: 0, callSiteColumn: 0 };
+      };
+      const reportPolicyWrite = (video, method) => {
+        if (!(video instanceof HTMLVideoElement)) return;
+        const site = callSiteSummary();
+        emit("video.remote_playback_policy_write", video, null, {
+          changeMethod: method,
+          requestedDisabled: video.hasAttribute(policyAttributeName),
+          callSiteHost: site.callSiteHost,
+          callSiteLine: site.callSiteLine,
+          callSiteColumn: site.callSiteColumn
+        });
+      };
+      const installAttributeWriteTracer = () => {
+        let installed = 0;
+        const wrapMethod = (prototype, methodName, nameIndex, normalizeName) => {
+          try {
+            const descriptor = Object.getOwnPropertyDescriptor(prototype, methodName);
+            if (!descriptor || typeof descriptor.value !== "function" || !descriptor.writable) return;
+            if (descriptor.value.__floatWebPolicyTrace === true) { installed++; return; }
+            const original = descriptor.value;
+            const wrapped = function(...args) {
+              const rawName = args[nameIndex];
+              const relevant = typeof rawName === "string" &&
+                normalizeName(rawName) === policyAttributeName &&
+                this instanceof HTMLVideoElement;
+              const result = Reflect.apply(original, this, args);
+              if (relevant) reportPolicyWrite(this, methodName);
+              return result;
+            };
+            Object.defineProperty(wrapped, "__floatWebPolicyTrace", { value: true });
+            Object.defineProperty(prototype, methodName, { ...descriptor, value: wrapped });
+            installed++;
+          } catch (_) {}
+        };
+        wrapMethod(Element.prototype, "setAttribute", 0, value => value.toLowerCase());
+        wrapMethod(Element.prototype, "removeAttribute", 0, value => value.toLowerCase());
+        wrapMethod(Element.prototype, "toggleAttribute", 0, value => value.toLowerCase());
+        wrapMethod(Element.prototype, "setAttributeNS", 1, value => value.split(":").pop().toLowerCase());
+        wrapMethod(Element.prototype, "removeAttributeNS", 1, value => value.toLowerCase());
+
+        let propertySetterInstalled = false;
+        try {
+          let prototype = HTMLMediaElement.prototype;
+          while (prototype && !propertySetterInstalled) {
+            const descriptor = Object.getOwnPropertyDescriptor(prototype, "disableRemotePlayback");
+            if (descriptor && typeof descriptor.set === "function" && descriptor.configurable) {
+              const originalSetter = descriptor.set;
+              Object.defineProperty(prototype, "disableRemotePlayback", {
+                ...descriptor,
+                set(value) {
+                  Reflect.apply(originalSetter, this, [value]);
+                  if (this instanceof HTMLVideoElement) reportPolicyWrite(this, "disableRemotePlayback.setter");
+                }
+              });
+              propertySetterInstalled = true;
+            }
+            prototype = Object.getPrototypeOf(prototype);
+          }
+        } catch (_) {}
+        emit("diagnostics.remote_playback_tracing_ready", null, null, {
+          attributeMethodsInstalled: installed,
+          propertySetterInstalled: propertySetterInstalled
+        });
+      };
+      installAttributeWriteTracer();
+
       scan(document);
       const observer = new MutationObserver(records => {
         records.forEach(record => {
@@ -94,13 +200,11 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             const video = record.target;
             const name = record.attributeName || "";
             const newValue = video.getAttribute(name);
-            emit("video.attribute_changed", video, {
-              attributeName: name,
+            emit("video.attribute_changed", video, null, {
+              attributeName: name.toLowerCase(),
               oldAttributePresent: record.oldValue !== null,
-              oldAttributeValue: record.oldValue === null ? "absent" : record.oldValue,
               newAttributePresent: video.hasAttribute(name),
-              newAttributeValue: newValue === null ? "absent" : newValue,
-              pageReadyState: document.readyState
+              changeMethod: "mutation_observer_unattributed"
             });
           } else if (record.type === "childList") {
             record.addedNodes.forEach(scan);
