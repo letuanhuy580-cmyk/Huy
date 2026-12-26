@@ -626,25 +626,25 @@ jobs:
           info_plist = root / "Config/Info.plist"
 
           source = delegate.read_text()
-          old = "try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers, .allowAirPlay])"
-          new = "try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [.mixWithOthers])"
-          if old in source:
-              source = source.replace(old, new, 1)
+          original = "try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers, .allowAirPlay])"
+          long_form = "try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [.mixWithOthers])"
+          if long_form in source:
+              source = source.replace(long_form, original, 1)
               delegate.write_text(source)
-              print("Updated AVAudioSession to use the long-form video route-sharing policy.")
-          elif new in source:
-              print("AVAudioSession already uses the long-form video route-sharing policy.")
+              print("Restored the default route-sharing policy for user-selected video AirPlay.")
+          elif original in source:
+              print("AVAudioSession already uses the default route-sharing policy.")
           else:
               raise SystemExit("Expected AVAudioSession setup was not found; refusing an unsafe patch.")
 
           with info_plist.open("rb") as stream:
               plist = plistlib.load(stream)
-          plist["AVInitialRouteSharingPolicy"] = "LongFormVideo"
+          plist.pop("AVInitialRouteSharingPolicy", None)
           plist["UIFileSharingEnabled"] = True
           plist["LSSupportsOpeningDocumentsInPlace"] = True
           with info_plist.open("wb") as stream:
               plistlib.dump(plist, stream, fmt=plistlib.FMT_XML, sort_keys=False)
-          print("Set AVInitialRouteSharingPolicy=LongFormVideo in Config/Info.plist.")
+          print("Removed the LongFormVideo override so the video route picker can use system-managed independent routing.")
           PY
           plutil -lint "$APP_ROOT/Config/Info.plist"
           
