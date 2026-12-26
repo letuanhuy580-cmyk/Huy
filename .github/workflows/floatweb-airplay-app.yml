@@ -610,35 +610,11 @@ jobs:
           APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
           DIAGNOSTICS="$APP_ROOT/Sources/FloatWebApp/AirPlayDiagnostics.swift"
           LOG_VIEWER="$APP_ROOT/Sources/FloatWebApp/AirPlayLogsViewController.swift"
+          BUTTON_SCRIPT="$RUNNER_TEMP/floatweb-airplay-log-button.js"
 
           cp "$GITHUB_WORKSPACE/floatweb-diagnostics/AirPlayLogsViewController.swift" "$LOG_VIEWER"
 
-          python3 - "$DIAGNOSTICS" <<'PY'
-          import sys
-          from pathlib import Path
-
-          path = Path(sys.argv[1])
-          source = path.read_text()
-
-          def replace_once(old, new, label):
-              global source
-              if new in source:
-                  print(f"{label}: already installed")
-                  return
-              if old not in source:
-                  raise SystemExit(f"Could not find expected source anchor: {label}")
-              source = source.replace(old, new, 1)
-              print(f"{label}: installed")
-
-          old_clear_marker = 'session=\\(sessionID)\\\\n"'
-          new_clear_marker = 'session=\\(sessionID)\\n"'
-          if old_clear_marker in source:
-              source = source.replace(old_clear_marker, new_clear_marker, 1)
-              print("Fix log-clear newline marker: installed")
-          elif new_clear_marker not in source:
-              raise SystemExit("Could not locate the log-clear marker.")
-
-          button_script = chr(10).join(line[2:] if line.startswith("  ") else line for line in button_script.strip().splitlines()) + chr(10)
+          cat > "$BUTTON_SCRIPT" <<'JS'
                 const installDiagnosticsButton = () => {
                   if (window.top !== window || window.__floatWebDiagnosticsButtonInstalled) return;
                   if (!document.documentElement) {
@@ -667,8 +643,33 @@ jobs:
                   document.documentElement.appendChild(host);
                 };
                 installDiagnosticsButton();
-          """
-          button_script = chr(10).join(line[2:] if line.startswith("  ") else line for line in button_script.strip().splitlines()) + chr(10)
+          JS
+
+          python3 - "$DIAGNOSTICS" "$BUTTON_SCRIPT" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          button_script = Path(sys.argv[2]).read_text()
+
+          def replace_once(old, new, label):
+              global source
+              if new in source:
+                  print(f"{label}: already installed")
+                  return
+              if old not in source:
+                  raise SystemExit(f"Could not find expected source anchor: {label}")
+              source = source.replace(old, new, 1)
+              print(f"{label}: installed")
+
+          old_clear_marker = 'session=\\(sessionID)\\\\n"'
+          new_clear_marker = 'session=\\(sessionID)\\n"'
+          if old_clear_marker in source:
+              source = source.replace(old_clear_marker, new_clear_marker, 1)
+              print("Fix log-clear newline marker: installed")
+          elif new_clear_marker not in source:
+              raise SystemExit("Could not locate the log-clear marker.")
 
           probe_anchor = '      document.addEventListener("fullscreenchange", () => emit("document.fullscreenchange", null), { passive: true });' + chr(10)
           if "floatWebDiagnosticsButtonInstalled" not in source:
@@ -688,50 +689,51 @@ jobs:
               '            return' + chr(10) +
               '        }' + chr(10)
           )
-          replace_once(handler_anchor, handler_addition, "Connect the visible log button to native viewer")
+          replace_once(handler_anchor, handler_addition, "Connect visible button to native viewer")
 
-          viewer_methods = """    private func presentLogViewer() {
-              DispatchQueue.main.async { [weak self] in
-                  guard let self else { return }
-                  let windows = UIApplication.shared.connectedScenes
-                      .compactMap { $0 as? UIWindowScene }
-                      .flatMap { $0.windows }
-                  guard let root = windows.first(where: { $0.isKeyWindow })?.rootViewController else {
-                      self.record(event: "diagnostics.viewer.no_presenter")
-                      return
-                  }
-
-                  let presenter = self.topViewController(from: root)
-                  let logs = AirPlayLogsViewController()
-                  let navigation = UINavigationController(rootViewController: logs)
-                  navigation.modalPresentationStyle = .pageSheet
-                  if #available(iOS 15.0, *) {
-                      navigation.sheetPresentationController?.detents = [.large()]
-                      navigation.sheetPresentationController?.prefersGrabberVisible = true
-                  }
-                  presenter.present(navigation, animated: true)
-                  self.record(event: "diagnostics.viewer.presented")
-              }
-          }
-
-          private func topViewController(from root: UIViewController) -> UIViewController {
-              var current = root
-              while true {
-                  if let presented = current.presentedViewController {
-                      current = presented
-                  } else if let navigation = current as? UINavigationController,
-                            let visible = navigation.visibleViewController {
-                      current = visible
-                  } else if let tabs = current as? UITabBarController,
-                            let selected = tabs.selectedViewController {
-                      current = selected
-                  } else {
-                      return current
-                  }
-              }
-          }
-
-          """
+          viewer_lines = [
+              '    private func presentLogViewer() {',
+              '        DispatchQueue.main.async { [weak self] in',
+              '            guard let self else { return }',
+              '            let windows = UIApplication.shared.connectedScenes',
+              '                .compactMap { $0 as? UIWindowScene }',
+              '                .flatMap { $0.windows }',
+              '            guard let root = windows.first(where: { $0.isKeyWindow })?.rootViewController else {',
+              '                self.record(event: "diagnostics.viewer.no_presenter")',
+              '                return',
+              '            }',
+              '            let presenter = self.topViewController(from: root)',
+              '            let logs = AirPlayLogsViewController()',
+              '            let navigation = UINavigationController(rootViewController: logs)',
+              '            navigation.modalPresentationStyle = .pageSheet',
+              '            if #available(iOS 15.0, *) {',
+              '                navigation.sheetPresentationController?.detents = [.large()]',
+              '                navigation.sheetPresentationController?.prefersGrabberVisible = true',
+              '            }',
+              '            presenter.present(navigation, animated: true)',
+              '            self.record(event: "diagnostics.viewer.presented")',
+              '        }',
+              '    }',
+              '',
+              '    private func topViewController(from root: UIViewController) -> UIViewController {',
+              '        var current = root',
+              '        while true {',
+              '            if let presented = current.presentedViewController {',
+              '                current = presented',
+              '            } else if let navigation = current as? UINavigationController,',
+              '                      let visible = navigation.visibleViewController {',
+              '                current = visible',
+              '            } else if let tabs = current as? UITabBarController,',
+              '                      let selected = tabs.selectedViewController {',
+              '                current = selected',
+              '            } else {',
+              '                return current',
+              '            }',
+              '        }',
+              '    }',
+              ''
+          ]
+          viewer_methods = chr(10).join(viewer_lines) + chr(10)
           route_anchor = "    @objc private func routeDidChange(_ notification: Notification) {" + chr(10)
           replace_once(route_anchor, viewer_methods + route_anchor, "Add native log viewer presenter")
 
