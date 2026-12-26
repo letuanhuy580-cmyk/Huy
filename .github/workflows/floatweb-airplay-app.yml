@@ -161,6 +161,7 @@ jobs:
           replace_once(
               "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n",
               "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n"
+              "        routePicker.prioritizesVideoDevices = true\\n"
               "        configureButton(videoAirPlayButton, symbol: \"airplayvideo\", title: \"Truyền video qua AirPlay\", action: #selector(requestVideoAirPlay))\n",
               "Configure video AirPlay toolbar button"
           )
@@ -331,6 +332,55 @@ jobs:
               return candidates.sort((a, b) => score(b) - score(a))[0] || null;
             };
 
+            const userRemotePlaybackOverrides = new WeakSet();
+            const installRemotePlaybackOverrideObserver = () => {
+              if (window.__floatWebRemotePlaybackOverrideObserverInstalled) return;
+              window.__floatWebRemotePlaybackOverrideObserverInstalled = true;
+              const observer = new MutationObserver(records => {
+                records.forEach(record => {
+                  if (record.attributeName !== "disableRemotePlayback") return;
+                  const video = record.target;
+                  if (!(video instanceof HTMLMediaElement) ||
+                      !userRemotePlaybackOverrides.has(video) ||
+                      !video.hasAttribute("disableRemotePlayback")) return;
+                  video.removeAttribute("disableRemotePlayback");
+                  try { video.disableRemotePlayback = false; } catch (_) {}
+                  report("page.video_airplay.remote_policy_reapplied_by_page", video);
+                });
+              });
+              observer.observe(document.documentElement, {
+                attributes: true,
+                attributeFilter: ["disableRemotePlayback"],
+                subtree: true
+              });
+            };
+
+            const prepareRemotePlaybackForUser = video => {
+              if (!video) return { allowed: false, reason: "no_video" };
+              const legacyAirPlayDenied =
+                video.hasAttribute("x-webkit-wirelessvideoplaybackdisabled") ||
+                (video.getAttribute("x-webkit-airplay") || "").toLowerCase() === "deny" ||
+                (video.getAttribute("airplay") || "").toLowerCase() === "deny";
+              if (legacyAirPlayDenied) {
+                return { allowed: false, reason: "explicit_legacy_airplay_denial", removed: false };
+              }
+
+              const removed = video.hasAttribute("disableRemotePlayback") || video.disableRemotePlayback === true;
+              userRemotePlaybackOverrides.add(video);
+              if (removed) video.removeAttribute("disableRemotePlayback");
+              try { video.disableRemotePlayback = false; } catch (_) {}
+
+              const stillDisabled =
+                video.hasAttribute("disableRemotePlayback") ||
+                video.disableRemotePlayback === true ||
+                video.webkitWirelessVideoPlaybackDisabled === true;
+              return {
+                allowed: !stillDisabled,
+                reason: stillDisabled ? "wireless_playback_still_disabled" : "user_override_applied",
+                removed
+              };
+            };
+
             const host = document.createElement("div");
             host.id = "floatweb-video-airplay-control";
             host.style.cssText = "position:fixed;z-index:2147483647;display:none;pointer-events:none;";
@@ -375,6 +425,7 @@ jobs:
                 return;
               }
               document.documentElement.appendChild(host);
+              installRemotePlaybackOverrideObserver();
               positionControl();
               const scan = root => {
                 if (!root) return;
@@ -432,6 +483,33 @@ jobs:
                 });
                 return;
               }
+
+              if (video.readyState < 1 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+                report("page.video_airplay.media_not_ready", video, {
+                  trustedGesture: trusted, userActivation: activation
+                });
+                const label = button.querySelector("span");
+                if (label) label.textContent = "Đang tải";
+                return;
+              }
+
+              const remotePolicy = prepareRemotePlaybackForUser(video);
+              report("page.video_airplay.remote_policy_checked", video, {
+                removedDisableRemotePlayback: remotePolicy.removed,
+                remotePolicyAllowed: remotePolicy.allowed,
+                remotePolicyReason: remotePolicy.reason,
+                trustedGesture: trusted,
+                userActivation: activation
+              });
+              if (!remotePolicy.allowed) {
+                report("page.video_airplay.blocked_after_user_override", video, {
+                  reason: remotePolicy.reason
+                });
+                const label = button.querySelector("span");
+                if (label) label.textContent = "Không hỗ trợ";
+                return;
+              }
+
               try {
                 // Keep this call synchronous inside the real page-button tap.
                 video.webkitShowPlaybackTargetPicker();
