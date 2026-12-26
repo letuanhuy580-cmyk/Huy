@@ -19,6 +19,12 @@ final class AirPlayLogsViewController: UIViewController {
             target: self,
             action: #selector(closeViewer)
         )
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "Thử video",
+            style: .plain,
+            target: self,
+            action: #selector(openVideoTest)
+        )
         configureInterface()
         refreshLogs(scrollToEnd: true)
     }
@@ -193,6 +199,16 @@ final class AirPlayLogsViewController: UIViewController {
 
     @objc private func closeViewer() {
         dismiss(animated: true)
+    }
+
+    @objc private func openVideoTest() {
+        let controller = AirPlayDiagnosticsTestViewController()
+        if let navigationController {
+            navigationController.pushViewController(controller, animated: true)
+        } else {
+            let navigation = UINavigationController(rootViewController: controller)
+            present(navigation, animated: true)
+        }
     }
 
     private func showMessage(_ message: String) {
