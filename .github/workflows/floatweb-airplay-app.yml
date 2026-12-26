@@ -627,7 +627,7 @@ jobs:
 
           source = delegate.read_text()
           old = "try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers, .allowAirPlay])"
-          new = "try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [])"
+          new = "try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [.mixWithOthers])"
           if old in source:
               source = source.replace(old, new, 1)
               delegate.write_text(source)
