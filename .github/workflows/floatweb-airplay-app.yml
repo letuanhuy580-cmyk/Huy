@@ -298,6 +298,12 @@ jobs:
                     ? video.webkitCurrentPlaybackTargetIsWireless : null,
                   targetAvailability: video && typeof video.webkitHasWirelessPlaybackTarget === "boolean"
                     ? video.webkitHasWirelessPlaybackTarget : "unknown",
+                  wirelessVideoPlaybackDisabled: video && typeof video.webkitWirelessVideoPlaybackDisabled === "boolean" ? video.webkitWirelessVideoPlaybackDisabled : "unknown",
+                  disableRemotePlayback: video ? !!video.disableRemotePlayback : "unknown",
+                  airplayAttribute: video ? (video.getAttribute("x-webkit-airplay") || video.getAttribute("airplay") || "unset") : "none",
+                  controlsList: video && video.controlsList ? Array.from(video.controlsList).join(",") : "",
+                  currentSrcKind: (() => { const value = video ? (video.currentSrc || video.src || "") : ""; if (!value) return "empty"; try { return new URL(value, location.href).protocol.replace(":", ""); } catch (_) { return "unparseable"; } })(),
+                  playbackPickerAvailable: video ? typeof video.webkitShowPlaybackTargetPicker === "function" : false,
                   isVisible: rect ? (rect.width > 0 && rect.height > 0) : null,
                   inViewport: rect ? (rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth) : null
                 };
@@ -588,7 +594,8 @@ jobs:
           browser = target_dir / "BrowserViewController.swift"
           browser_source = browser.read_text()
           anchor = "            configuration.userContentController = controller"
-          hook = """            configuration.userContentController = controller
+          hook = """            configuration.allowsAirPlayForMediaPlayback = true
+            configuration.userContentController = controller
             controller.add(AirPlayDiagnostics.shared, name: AirPlayDiagnostics.messageName)
             controller.addUserScript(WKUserScript(
                 source: AirPlayDiagnostics.mediaProbeScript,
