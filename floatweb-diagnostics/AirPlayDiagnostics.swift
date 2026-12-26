@@ -76,7 +76,10 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
               "propertySetterInstalled", "initialRemotePlaybackPolicy",
               "htmlInsertionMethod", "htmlContainsVideo", "htmlContainsRemotePolicy",
               "insertionMethod", "nodeName", "policySource", "createdVideoCount",
-              "disabledVideoCount", "presentationMode"
+              "disabledVideoCount", "presentationMode",
+              "htmlInsertionMethodsInstalled", "htmlSetterMethodsInstalled",
+              "parserMethodsInstalled", "nodeInsertionMethodsInstalled",
+              "videoCreationMethodsInstalled"
             ];
             allowedExtraKeys.forEach(key => {
               if (!Object.prototype.hasOwnProperty.call(extra, key)) return;
@@ -591,9 +594,9 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
         let type = raw.flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
             .map { String(describing: $0) } ?? "unknown"
         let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-        let phase = "unknown"
-        if let raw {
-            phase = AVAudioSession.InterruptionType(rawValue: raw) == .began ? "began" : "ended"
+        var phase = "unknown"
+        if let raw, let interruptionType = AVAudioSession.InterruptionType(rawValue: raw) {
+            phase = interruptionType == .began ? "began" : "ended"
         }
         let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
         record(event: "audio.interruption", fields: [
