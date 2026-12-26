@@ -620,6 +620,7 @@ jobs:
           BUTTON_SCRIPT="$RUNNER_TEMP/floatweb-airplay-log-button.js"
 
           cp "$GITHUB_WORKSPACE/floatweb-diagnostics/AirPlayLogsViewController.swift" "$LOG_VIEWER"
+          cp "$GITHUB_WORKSPACE/floatweb-diagnostics/AirPlayDiagnosticsTestViewController.swift" "$APP_ROOT/Sources/FloatWebApp/AirPlayDiagnosticsTestViewController.swift"
 
           cat > "$BUTTON_SCRIPT" <<'JS'
                 const installDiagnosticsButton = () => {
