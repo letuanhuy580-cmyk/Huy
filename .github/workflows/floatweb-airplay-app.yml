@@ -603,17 +603,21 @@ jobs:
           print("Installed AirPlayDiagnostics.swift and connected runtime media events.")
           PY
 
-      - name: Add in-app AirPlay log viewer
+      - name: Add visible in-app AirPlay log button
         shell: bash
         run: |
           set -euo pipefail
           APP_ROOT="$RUNNER_TEMP/FloatWeb_AirPlay_App"
-          cp "$GITHUB_WORKSPACE/floatweb-diagnostics/AirPlayLogsViewController.swift" "$APP_ROOT/Sources/FloatWebApp/AirPlayLogsViewController.swift"
-          python3 - "$APP_ROOT" <<'PY'
+          DIAGNOSTICS="$APP_ROOT/Sources/FloatWebApp/AirPlayDiagnostics.swift"
+          LOG_VIEWER="$APP_ROOT/Sources/FloatWebApp/AirPlayLogsViewController.swift"
+
+          cp "$GITHUB_WORKSPACE/floatweb-diagnostics/AirPlayLogsViewController.swift" "$LOG_VIEWER"
+
+          python3 - "$DIAGNOSTICS" <<'PY'
           import sys
           from pathlib import Path
 
-          path = Path(sys.argv[1]) / "Sources/FloatWebApp/BrowserViewController.swift"
+          path = Path(sys.argv[1])
           source = path.read_text()
 
           def replace_once(old, new, label):
@@ -626,41 +630,119 @@ jobs:
               source = source.replace(old, new, 1)
               print(f"{label}: installed")
 
-          replace_once(
-              '        sheet.addAction(UIAlertAction(title: "Cài đặt trình duyệt", style: .default, handler: { [weak self] _ in self?.showGeneralMenu() }))\n',
-              '        sheet.addAction(UIAlertAction(title: "Nhật ký AirPlay", style: .default, handler: { [weak self] _ in self?.showAirPlayLogs() }))\n'
-              '        sheet.addAction(UIAlertAction(title: "Cài đặt trình duyệt", style: .default, handler: { [weak self] _ in self?.showGeneralMenu() }))\n',
-              "Add AirPlay logs to site menu"
-          )
+          old_clear_marker = 'session=\\(sessionID)\\\\n"'
+          new_clear_marker = 'session=\\(sessionID)\\n"'
+          if old_clear_marker in source:
+              source = source.replace(old_clear_marker, new_clear_marker, 1)
+              print("Fix log-clear newline marker: installed")
+          elif new_clear_marker not in source:
+              raise SystemExit("Could not locate the log-clear marker.")
 
-          replace_once(
-              '        sheet.addAction(UIAlertAction(title: "Lịch sử", style: .default, handler: { [weak self] _ in self?.showHistory() }))\n',
-              '        sheet.addAction(UIAlertAction(title: "Lịch sử", style: .default, handler: { [weak self] _ in self?.showHistory() }))\n'
-              '        sheet.addAction(UIAlertAction(title: "Nhật ký AirPlay", style: .default, handler: { [weak self] _ in self?.showAirPlayLogs() }))\n',
-              "Add AirPlay logs to general menu"
-          )
+          button_script = r"""
+                const installDiagnosticsButton = () => {
+                  if (window.top !== window || window.__floatWebDiagnosticsButtonInstalled) return;
+                  if (!document.documentElement) {
+                    document.addEventListener("DOMContentLoaded", installDiagnosticsButton, { once: true });
+                    return;
+                  }
+                  window.__floatWebDiagnosticsButtonInstalled = true;
 
-          method_anchor = "    private func presentPopoverSafe(_ alert: UIAlertController, source: UIView) {\n"
-          method = (
-              "    private func showAirPlayLogs() {\n"
-              "        AirPlayDiagnostics.shared.record(event: \"diagnostics.viewer.opened\")\n"
-              "        let logs = AirPlayLogsViewController()\n"
-              "        let navigation = UINavigationController(rootViewController: logs)\n"
-              "        navigation.modalPresentationStyle = .pageSheet\n"
-              "        if #available(iOS 15.0, *) {\n"
-              "            navigation.sheetPresentationController?.detents = [.large()]\n"
-              "            navigation.sheetPresentationController?.prefersGrabberVisible = true\n"
-              "        }\n"
-              "        present(navigation, animated: true)\n"
-              "    }\n"
-              "\n"
+                  const host = document.createElement("div");
+                  host.setAttribute("aria-label", "Nhật ký AirPlay");
+                  host.style.cssText = "position:fixed;top:18%;right:8px;z-index:2147483647;pointer-events:auto;";
+                  const shadow = host.attachShadow({ mode: "closed" });
+                  const button = document.createElement("button");
+                  button.type = "button";
+                  button.textContent = "NHẬT KÝ";
+                  button.setAttribute("aria-label", "Mở nhật ký AirPlay");
+                  button.style.cssText = "all:initial;display:flex;align-items:center;justify-content:center;min-width:76px;height:34px;padding:0 11px;box-sizing:border-box;border:1px solid rgba(255,255,255,.28);border-radius:18px;background:rgba(12,18,30,.90);color:#fff;font:600 12px -apple-system,BlinkMacSystemFont,sans-serif;letter-spacing:.2px;box-shadow:0 3px 12px rgba(0,0,0,.35);cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;";
+                  button.addEventListener("click", event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    try {
+                      window.webkit.messageHandlers[bridgeName].postMessage({ command: "openLogs" });
+                    } catch (_) {}
+                  });
+                  shadow.appendChild(button);
+                  document.documentElement.appendChild(host);
+                };
+                installDiagnosticsButton();
+          """
+          button_script = "\\n".join(line[2:] if line.startswith("  ") else line for line in button_script.strip("\\n").splitlines()) + "\\n"
+
+          probe_anchor = '      document.addEventListener("fullscreenchange", () => emit("document.fullscreenchange", null), { passive: true });\\n'
+          if "floatWebDiagnosticsButtonInstalled" not in source:
+              if probe_anchor not in source:
+                  raise SystemExit("Could not locate the media-probe script insertion point.")
+              source = source.replace(probe_anchor, probe_anchor + button_script, 1)
+              print("Add visible AirPlay diagnostics button: installed")
+          else:
+              print("Add visible AirPlay diagnostics button: already installed")
+
+          handler_anchor = '        guard message.name == Self.messageName, let body = message.body as? [String: Any] else { return }\\n'
+          handler_addition = (
+              handler_anchor +
+              '        if body["command"] as? String == "openLogs" {\\n'
+              '            record(event: "diagnostics.viewer.open_requested")\\n'
+              '            presentLogViewer()\\n'
+              '            return\\n'
+              '        }\\n'
           )
-          replace_once(method_anchor, method + method_anchor, "Add AirPlay log viewer presenter")
+          replace_once(handler_anchor, handler_addition, "Connect the visible log button to native viewer")
+
+          viewer_methods = """    private func presentLogViewer() {
+              DispatchQueue.main.async { [weak self] in
+                  guard let self else { return }
+                  let windows = UIApplication.shared.connectedScenes
+                      .compactMap { $0 as? UIWindowScene }
+                      .flatMap { $0.windows }
+                  guard let root = windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+                      self.record(event: "diagnostics.viewer.no_presenter")
+                      return
+                  }
+
+                  let presenter = self.topViewController(from: root)
+                  let logs = AirPlayLogsViewController()
+                  let navigation = UINavigationController(rootViewController: logs)
+                  navigation.modalPresentationStyle = .pageSheet
+                  if #available(iOS 15.0, *) {
+                      navigation.sheetPresentationController?.detents = [.large()]
+                      navigation.sheetPresentationController?.prefersGrabberVisible = true
+                  }
+                  presenter.present(navigation, animated: true)
+                  self.record(event: "diagnostics.viewer.presented")
+              }
+          }
+
+          private func topViewController(from root: UIViewController) -> UIViewController {
+              var current = root
+              while true {
+                  if let presented = current.presentedViewController {
+                      current = presented
+                  } else if let navigation = current as? UINavigationController,
+                            let visible = navigation.visibleViewController {
+                      current = visible
+                  } else if let tabs = current as? UITabBarController,
+                            let selected = tabs.selectedViewController {
+                      current = selected
+                  } else {
+                      return current
+                  }
+              }
+          }
+
+          """
+          route_anchor = "    @objc private func routeDidChange(_ notification: Notification) {\\n"
+          replace_once(route_anchor, viewer_methods + route_anchor, "Add native log viewer presenter")
 
           path.write_text(source)
-          print("Installed in-app AirPlay log viewer and menu entry points.")
+          print("Installed the always-visible AirPlay log button and native log viewer.")
           PY
 
+          grep -q 'floatWebDiagnosticsButtonInstalled' "$DIAGNOSTICS"
+          grep -q 'diagnostics.viewer.open_requested' "$DIAGNOSTICS"
+          test -s "$LOG_VIEWER"
+          echo "Visible log-button source checks passed."
       - name: Install FloatWeb app icon
         shell: bash
         run: |
