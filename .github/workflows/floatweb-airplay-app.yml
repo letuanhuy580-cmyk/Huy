@@ -16,8 +16,8 @@ concurrency:
 
 jobs:
   build:
-    # Pin a known Xcode-capable image instead of following macos-latest.
-    runs-on: macos-15-intel
+    # Use Apple Silicon so Homebrew can install native prebuilt bottles.
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout source
