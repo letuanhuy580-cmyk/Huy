@@ -57,6 +57,9 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             wirelessVideoPlaybackDisabled: media && element instanceof HTMLVideoElement && typeof element.webkitWirelessVideoPlaybackDisabled === "boolean" ? element.webkitWirelessVideoPlaybackDisabled : null,
             disableRemotePlayback: media && element instanceof HTMLVideoElement ? !!element.disableRemotePlayback : null,
             airplayAttribute: media && element instanceof HTMLVideoElement ? (element.getAttribute("x-webkit-airplay") || element.getAttribute("airplay") || "unset") : null,
+            remotePlaybackAttributePresent: media && element instanceof HTMLVideoElement ? element.hasAttribute("disableremoteplayback") : null,
+            remotePlaybackAttributeValue: media && element instanceof HTMLVideoElement ? (element.getAttribute("disableremoteplayback") === null ? "absent" : element.getAttribute("disableremoteplayback")) : null,
+            pageReadyState: document.readyState,
             controlsList: media && element instanceof HTMLVideoElement && element.controlsList ? Array.from(element.controlsList).join(",") : null,
             currentSrcKind: media && element instanceof HTMLVideoElement ? (() => { const value = element.currentSrc || element.src || ""; if (!value) return "empty"; try { return new URL(value, location.href).protocol.replace(":", ""); } catch (_) { return "unparseable"; } })() : null,
             playbackPickerAvailable: media && element instanceof HTMLVideoElement ? typeof element.webkitShowPlaybackTargetPicker === "function" : null,
@@ -85,8 +88,36 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
         if (root.querySelectorAll) root.querySelectorAll("video,audio").forEach(watch);
       };
       scan(document);
-      new MutationObserver(records => records.forEach(record => record.addedNodes.forEach(scan)))
-        .observe(document.documentElement || document, { childList: true, subtree: true });
+      const observer = new MutationObserver(records => {
+        records.forEach(record => {
+          if (record.type === "attributes" && record.target instanceof HTMLVideoElement) {
+            const video = record.target;
+            const name = record.attributeName || "";
+            const newValue = video.getAttribute(name);
+            emit("video.attribute_changed", video, {
+              attributeName: name,
+              oldAttributePresent: record.oldValue !== null,
+              oldAttributeValue: record.oldValue === null ? "absent" : record.oldValue,
+              newAttributePresent: video.hasAttribute(name),
+              newAttributeValue: newValue === null ? "absent" : newValue,
+              pageReadyState: document.readyState
+            });
+          } else if (record.type === "childList") {
+            record.addedNodes.forEach(scan);
+          }
+        });
+      });
+      observer.observe(document, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeOldValue: true,
+        attributeFilter: ["disableremoteplayback", "x-webkit-airplay", "airplay"]
+      });
+      document.addEventListener("DOMContentLoaded", () => {
+        scan(document);
+        emit("document.dom_content_loaded", null);
+      }, { once: true });
       document.addEventListener("visibilitychange", () => emit("document.visibilitychange", null), { passive: true });
       document.addEventListener("fullscreenchange", () => emit("document.fullscreenchange", null), { passive: true });
     })();
@@ -249,6 +280,9 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             "networkState", "currentTime", "duration", "videoWidth", "videoHeight",
             "wirelessTarget", "wirelessVideoPlaybackDisabled", "disableRemotePlayback", "airplayAttribute",
             "controlsList", "currentSrcKind", "playbackPickerAvailable", "hasWirelessTarget", "playbackTargetAvailability",
+            "remotePlaybackAttributePresent", "remotePlaybackAttributeValue", "pageReadyState",
+            "attributeName", "oldAttributePresent", "oldAttributeValue", "newAttributePresent", "newAttributeValue",
+            "testMode", "testStatus", "trustedGesture", "userActivation", "targetAvailability",
             "mediaID", "isVisible", "inViewport", "boxWidth", "boxHeight",
             "trustedGesture", "userActivation", "targetAvailability",
             "errorCode", "visibility"
