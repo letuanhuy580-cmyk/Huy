@@ -162,6 +162,7 @@ jobs:
               "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n",
               "        routePicker.accessibilityLabel = \"Chọn TV hoặc thiết bị AirPlay\"\n"
               "        routePicker.prioritizesVideoDevices = true\n"
+              "        routePicker.prioritizesVideoDevices = true\n"
               "        configureButton(videoAirPlayButton, symbol: \"airplayvideo\", title: \"Truyền video qua AirPlay\", action: #selector(requestVideoAirPlay))\n",
               "Configure video AirPlay toolbar button"
           )
@@ -333,26 +334,117 @@ jobs:
             };
 
             const userRemotePlaybackOverrides = new WeakSet();
+            let remotePlaybackOptIn = false;
+
+            const installSynchronousRemotePlaybackGuard = () => {
+              if (window.__floatWebSynchronousRemotePlaybackGuardInstalled) return;
+              window.__floatWebSynchronousRemotePlaybackGuardInstalled = true;
+
+              const isBlockedAttribute = name =>
+                typeof name === "string" && name.toLowerCase() === "disableremoteplayback";
+
+              const wrapAttributeMethod = (methodName, nameIndex, normalizeName = value => value) => {
+                try {
+                  const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, methodName);
+                  if (!descriptor || typeof descriptor.value !== "function" || !descriptor.writable) return;
+                  if (descriptor.value.__floatWebRemotePlaybackGuard === true) return;
+
+                  const original = descriptor.value;
+                  const wrapped = function(...args) {
+                    const rawName = args[nameIndex];
+                    const normalizedName = typeof rawName === "string" ? normalizeName(rawName) : "";
+                    if (remotePlaybackOptIn &&
+                        this instanceof HTMLVideoElement &&
+                        isBlockedAttribute(normalizedName)) {
+                      report("page.video_airplay.remote_policy_write_blocked", this, {
+                        changeMethod: methodName,
+                        requestedDisabled: true
+                      });
+                      return methodName === "toggleAttribute" ? false : undefined;
+                    }
+                    return Reflect.apply(original, this, args);
+                  };
+                  Object.defineProperty(wrapped, "__floatWebRemotePlaybackGuard", { value: true });
+                  Object.defineProperty(Element.prototype, methodName, { ...descriptor, value: wrapped });
+                } catch (_) {}
+              };
+
+              wrapAttributeMethod("setAttribute", 0, value => value.toLowerCase());
+              wrapAttributeMethod("toggleAttribute", 0, value => value.toLowerCase());
+              wrapAttributeMethod("setAttributeNS", 1, value => value.split(":").pop().toLowerCase());
+
+              try {
+                let prototype = HTMLMediaElement.prototype;
+                while (prototype) {
+                  const descriptor = Object.getOwnPropertyDescriptor(prototype, "disableRemotePlayback");
+                  if (descriptor &&
+                      typeof descriptor.set === "function" &&
+                      descriptor.configurable &&
+                      descriptor.set.__floatWebRemotePlaybackGuard !== true) {
+                    const originalSetter = descriptor.set;
+                    const guardedSetter = function(value) {
+                      if (remotePlaybackOptIn && this instanceof HTMLVideoElement && value === true) {
+                        report("page.video_airplay.remote_policy_write_blocked", this, {
+                          changeMethod: "disableRemotePlayback.setter",
+                          requestedDisabled: true
+                        });
+                        return;
+                      }
+                      return Reflect.apply(originalSetter, this, [value]);
+                    };
+                    Object.defineProperty(guardedSetter, "__floatWebRemotePlaybackGuard", { value: true });
+                    Object.defineProperty(prototype, "disableRemotePlayback", {
+                      ...descriptor,
+                      set: guardedSetter
+                    });
+                    break;
+                  }
+                  prototype = Object.getPrototypeOf(prototype);
+                }
+              } catch (_) {}
+            };
+            installSynchronousRemotePlaybackGuard();
+
+            const enforceUserRemotePlaybackPreference = video => {
+              if (!(video instanceof HTMLVideoElement) || !remotePlaybackOptIn) return;
+              if (video.hasAttribute("disableRemotePlayback")) {
+                video.removeAttribute("disableRemotePlayback");
+              }
+              try { video.disableRemotePlayback = false; } catch (_) {}
+              userRemotePlaybackOverrides.add(video);
+              report("page.video_airplay.remote_policy_reapplied_by_page", video);
+            };
+
             const installRemotePlaybackOverrideObserver = () => {
               if (window.__floatWebRemotePlaybackOverrideObserverInstalled) return;
               window.__floatWebRemotePlaybackOverrideObserverInstalled = true;
+              const scan = root => {
+                if (!root) return;
+                if (root instanceof HTMLVideoElement) enforceUserRemotePlaybackPreference(root);
+                if (root.querySelectorAll) {
+                  root.querySelectorAll("video").forEach(enforceUserRemotePlaybackPreference);
+                }
+              };
               const observer = new MutationObserver(records => {
                 records.forEach(record => {
-                  if (record.attributeName !== "disableRemotePlayback") return;
-                  const video = record.target;
-                  if (!(video instanceof HTMLMediaElement) ||
-                      !userRemotePlaybackOverrides.has(video) ||
-                      !video.hasAttribute("disableRemotePlayback")) return;
-                  video.removeAttribute("disableRemotePlayback");
-                  try { video.disableRemotePlayback = false; } catch (_) {}
-                  report("page.video_airplay.remote_policy_reapplied_by_page", video);
+                  if (record.type === "attributes") {
+                    if (record.target instanceof HTMLVideoElement) {
+                      enforceUserRemotePlaybackPreference(record.target);
+                    }
+                    return;
+                  }
+                  if (record.type === "childList") {
+                    record.addedNodes.forEach(scan);
+                  }
                 });
               });
               observer.observe(document.documentElement, {
                 attributes: true,
                 attributeFilter: ["disableRemotePlayback"],
+                childList: true,
                 subtree: true
               });
+              scan(document);
             };
 
             const prepareRemotePlaybackForUser = video => {
@@ -365,6 +457,8 @@ jobs:
                 return { allowed: false, reason: "explicit_legacy_airplay_denial", removed: false };
               }
 
+              // Apply this only after the user explicitly requests AirPlay.
+              remotePlaybackOptIn = true;
               const removed = video.hasAttribute("disableRemotePlayback") || video.disableRemotePlayback === true;
               userRemotePlaybackOverrides.add(video);
               if (removed) video.removeAttribute("disableRemotePlayback");
@@ -626,14 +720,19 @@ jobs:
           info_plist = root / "Config/Info.plist"
 
           source = delegate.read_text()
-          original = "try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers, .allowAirPlay])"
+          preferred = "try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])"
+          explicit_allow_airplay = "try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers, .allowAirPlay])"
           long_form = "try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [.mixWithOthers])"
           if long_form in source:
-              source = source.replace(long_form, original, 1)
+              source = source.replace(long_form, preferred, 1)
               delegate.write_text(source)
-              print("Restored the default route-sharing policy for user-selected video AirPlay.")
-          elif original in source:
-              print("AVAudioSession already uses the default route-sharing policy.")
+              print("Restored default route sharing and removed the explicit allowAirPlay option.")
+          elif explicit_allow_airplay in source:
+              source = source.replace(explicit_allow_airplay, preferred, 1)
+              delegate.write_text(source)
+              print("Removed explicit allowAirPlay; playback category enables AirPlay implicitly.")
+          elif preferred in source:
+              print("AVAudioSession already uses playback category with implicit AirPlay support.")
           else:
               raise SystemExit("Expected AVAudioSession setup was not found; refusing an unsafe patch.")
 
