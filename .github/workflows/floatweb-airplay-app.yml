@@ -155,6 +155,74 @@ jobs:
                       raise SystemExit(f"Unsafe patch bundle path: {member.name}")
               archive.extractall(target_root, members=members)
           PY
+          # Adjust the patch helper to accept event objects with pre-existing identity fields.
+          python3 - "$PATCH_ROOT/patch_observer.py" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+
+          old_info = '    script = replace_once(script, info_id_old, info_id_new, "event identity fields")'
+          new_info = r'''    info_start = script.find("          const info = {")
+          info_end = script.find("\n          };", info_start)
+          if info_start < 0 or info_end < 0:
+              raise SystemExit("event identity fields: could not locate the info object")
+          info_block = script[info_start:info_end]
+          identity_fields = [
+              ("documentInstanceId", "documentInstanceId"),
+              ("isTopFrame", "isTopFrame"),
+              ("videoElementId", "videoElementId"),
+              ("mediaSourceId", "mediaSourceId"),
+              ("objectURLId", "sourceObjectURLRecord ? sourceObjectURLRecord.objectURLId : null"),
+              ("objectURLCreatedAt", "sourceObjectURLRecord ? sourceObjectURLRecord.createdAt : null"),
+              ("totalVideoFrames", "totalVideoFrames")
+          ]
+          missing_identity = [(key, value) for key, value in identity_fields if (key + ":") not in info_block]
+          if missing_identity:
+              identity_anchor = "            event: eventName,\n"
+              if script.count(identity_anchor) != 1:
+                  raise SystemExit("event identity fields: expected one event property anchor, found " + str(script.count(identity_anchor)))
+              identity_lines = "".join("            " + key + ": " + value + ",\n" for key, value in missing_identity)
+              script = script.replace(identity_anchor, identity_anchor + identity_lines, 1)'''
+          if source.count(old_info) != 1:
+              raise SystemExit("event identity patcher hook not found exactly once")
+          source = source.replace(old_info, new_info, 1)
+
+          old_extras = '    script = replace_once(script, extras_old, extras_new, "extra identity allow-list")'
+          new_extras = r'''    extras_start = script.find("            const allowedExtraKeys = [")
+          extras_end = script.find("\n            ];", extras_start)
+          if extras_start < 0 or extras_end < 0:
+              raise SystemExit("extra identity allow-list: could not locate allowedExtraKeys")
+          extras_block = script[extras_start:extras_end]
+          required_extra_keys = [
+              "documentInstanceId", "isTopFrame", "videoElementId", "mediaSourceId",
+              "objectURLId", "objectURLCreatedAt", "objectURLAgeMs", "previousVideoElementId",
+              "oldMediaSourceId", "newMediaSourceId", "oldSourceKind", "newSourceKind",
+              "srcObjectIsNull", "srcSetterInstalled", "srcObjectSetterInstalled",
+              "revokeObjectURLProbeInstalled", "resetReason", "previousReadyState",
+              "previousCurrentTime", "previousDuration", "previousTotalVideoFrames",
+              "removalMethod", "replacementDetected", "testRunID"
+          ]
+          missing_extra_keys = [key for key in required_extra_keys if ('"' + key + '"') not in extras_block]
+          if missing_extra_keys:
+              block = script[extras_start:extras_end]
+              block_lines = block.splitlines()
+              if not block_lines[-1].rstrip().endswith(","):
+                  block_lines[-1] = block_lines[-1].rstrip() + ","
+                  block = "\n".join(block_lines)
+                  script = script[:extras_start] + block + script[extras_end:]
+                  extras_end = script.find("\n            ];", extras_start)
+              add_lines = "".join('              "' + key + '",\n' for key in missing_extra_keys)
+              script = script[:extras_end] + "\n" + add_lines.rstrip("\n") + script[extras_end:]'''
+          if source.count(old_extras) != 1:
+              raise SystemExit("extra-field patcher hook not found exactly once")
+          source = source.replace(old_extras, new_extras, 1)
+
+          path.write_text(source, encoding="utf-8")
+          print("Patcher now reconciles existing event/allow-list fields without duplicates.")
+          PY
+          python3 -m py_compile "$PATCH_ROOT/patch_observer.py" "$PATCH_ROOT/patch_observer_build.py"
           python3 "$PATCH_ROOT/patch_observer_build.py" "$DIAG_SOURCE" "$TEST_SOURCE"
           echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
           echo "MP4/MSE test controller patched: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
