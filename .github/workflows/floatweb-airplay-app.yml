@@ -259,7 +259,7 @@ jobs:
               "        raise SystemExit('read-only WeakSet watch: could not locate watch/scan function boundaries')",
               "    watch_start = script.rfind('\\n', 0, watch_pos) + 1",
               "    scan_start = script.rfind('\\n', 0, scan_pos) + 1",
-              "    script = script[:watch_start] + watch_new.rstrip() + '\\n' + script[scan_start:]"
+              "    script = script[:watch_start] + watch_new.rstrip() + '\\n      };\\n' + script[scan_start:]"
           ])
           if source.count(old_watch) != 1:
               raise SystemExit("WeakMap watch patcher hook not found exactly once")
