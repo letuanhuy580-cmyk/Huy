@@ -123,6 +123,42 @@ jobs:
           print("FloatWeb will respect the page's remote playback setting; no property or attribute override remains.")
           PY
 
+      - name: Patch read-only AirPlay media observer into restored app source
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb-fix-ui"
+          DIAG_SOURCE="$(find "$APP_ROOT" -type f -name 'AirPlayDiagnostics.swift' -print -quit)"
+          TEST_SOURCE="$(find "$APP_ROOT" -type f -name 'AirPlayDiagnosticsTestViewController.swift' -print -quit)"
+          test -n "$DIAG_SOURCE" && test -s "$DIAG_SOURCE"
+          test -n "$TEST_SOURCE" && test -s "$TEST_SOURCE"
+
+          PATCH_ROOT="$RUNNER_TEMP/floatweb-observer-patch"
+          mkdir -p "$PATCH_ROOT"
+          python3 - "$GITHUB_WORKSPACE/scripts/floatweb/patch_observer_bundle.tar.gz.b64" "$PATCH_ROOT" <<'PY'
+          import base64
+          import io
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          bundle_path = Path(sys.argv[1])
+          target_root = Path(sys.argv[2]).resolve()
+          payload = base64.b64decode(bundle_path.read_text().strip(), validate=True)
+          with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+              members = archive.getmembers()
+              for member in members:
+                  destination = (target_root / member.name).resolve()
+                  try:
+                      destination.relative_to(target_root)
+                  except ValueError:
+                      raise SystemExit(f"Unsafe patch bundle path: {member.name}")
+              archive.extractall(target_root, members=members)
+          PY
+          python3 "$PATCH_ROOT/patch_observer_build.py" "$DIAG_SOURCE" "$TEST_SOURCE"
+          echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
+          echo "MP4/MSE test controller patched: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Install XcodeGen
         shell: bash
         env:
