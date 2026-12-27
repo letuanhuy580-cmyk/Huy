@@ -640,6 +640,7 @@ jobs:
           with info_plist.open("rb") as stream:
               plist = plistlib.load(stream)
           plist.pop("AVInitialRouteSharingPolicy", None)
+          # Preserve the known Build 62 AirPlay route; background audio and forced WKWebView PiP stay opt-in.
           plist["UIFileSharingEnabled"] = True
           plist["LSSupportsOpeningDocumentsInPlace"] = True
           with info_plist.open("wb") as stream:
