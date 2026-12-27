@@ -267,29 +267,33 @@ jobs:
             exit 1
           fi
           if ! python3 "$PATCH_ROOT/patch_observer_build.py" "$DIAG_SOURCE" "$TEST_SOURCE"; then
-            echo "### Observer syntax context" >> "$GITHUB_STEP_SUMMARY"
-            python3 - "$DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import sys
+            echo "---- Observer syntax context ----"
+          python3 - <<'PY'
+          import os
           from pathlib import Path
-          path = Path(sys.argv[1])
-          source = path.read_text(encoding="utf-8")
-          marker = 'static let mediaProbeScript = #"""'
-          start = source.find(marker)
-          if start < 0:
-              print("mediaProbeScript declaration not found in modified Swift source")
-              raise SystemExit(0)
-          start = source.find("\\n", start) + 1
-          end = source.find('"""#', start)
-          if end < 0:
-              print("mediaProbeScript closing delimiter not found")
-              raise SystemExit(0)
-          js = source[start:end]
-          lines = js.splitlines()
-          print("Extracted mediaProbeScript line count:", len(lines))
-          for i in range(max(0, len(lines)-45), len(lines)):
-              print(f"{i+1:04d}: {lines[i]}")
+
+          roots = [Path("/private/var/folders"), Path("/tmp")]
+          candidates = []
+          for root in roots:
+              if root.exists():
+                  for path in root.rglob("*.js"):
+                      try:
+                          if path.stat().st_mtime > __import__("time").time() - 180:
+                              candidates.append(path)
+                      except OSError:
+                          pass
+          candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+          if candidates:
+              target = candidates[0]
+              print("Newest temporary JS:", target)
+              lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+              for i in range(max(0, len(lines)-70), len(lines)):
+                  print(f"{i+1:04d}: {lines[i]}")
+          else:
+              print("No temporary JS file remained; source file was not committed by the patcher.")
           PY
-            exit 1
+          echo "---- End observer syntax context ----"
+          exit 1
           fi
           echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
           echo "MP4/MSE test controller patched: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
