@@ -55,6 +55,74 @@ jobs:
           test -s "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift"
           test -s "$APP_ROOT/Sources/FloatWebApp/VideoAirPlayScript.swift"
 
+      - name: Respect page remote playback policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCRIPT="$RUNNER_TEMP/FloatWeb-fix-ui/Sources/FloatWebApp/VideoAirPlayScript.swift"
+          python3 - "$SCRIPT" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+
+          start_guard = "  const userRemotePlaybackOverrides = new WeakSet();"
+          start_prepare = "  const prepareRemotePlaybackForUser = video => {"
+          if start_guard in source:
+              guard_start = source.index(start_guard)
+              prepare_start = source.index(start_prepare, guard_start)
+              source = source[:guard_start] + source[prepare_start:]
+
+          start = source.index(start_prepare) if start_prepare in source else -1
+          if start >= 0:
+              end_marker = "\\n  };"
+              end = source.find(end_marker, start)
+              if end < 0:
+                  raise SystemExit("Could not find end of prepareRemotePlaybackForUser")
+              end += len(end_marker)
+              replacement = """  const prepareRemotePlaybackForUser = video => {
+            if (!video) return { allowed: false, reason: "no_video", removed: false };
+            const legacyAirPlayDenied =
+              video.hasAttribute("x-webkit-wirelessvideoplaybackdisabled") ||
+              (video.getAttribute("x-webkit-airplay") || "").toLowerCase() === "deny" ||
+              (video.getAttribute("airplay") || "").toLowerCase() === "deny";
+            if (legacyAirPlayDenied) {
+              return { allowed: false, reason: "explicit_legacy_airplay_denial", removed: false };
+            }
+            const pageDisabled =
+              video.hasAttribute("disableRemotePlayback") ||
+              video.disableRemotePlayback === true ||
+              video.webkitWirelessVideoPlaybackDisabled === true;
+            return {
+              allowed: !pageDisabled,
+              reason: pageDisabled ? "remote_playback_disabled_by_page" : "page_allows_remote_playback",
+              removed: false
+            };
+          };"""
+              source = source[:start] + replacement + source[end:]
+
+          source = source.replace("    installRemotePlaybackOverrideObserver();\\n", "")
+          source = source.replace(
+              "page.video_airplay.blocked_after_user_override",
+              "page.video_airplay.blocked_by_page_policy"
+          )
+          source = source.replace(
+              'if (label) label.textContent = "Không hỗ trợ";',
+              'if (label) label.textContent = "Trang chặn";'
+          )
+
+          if "userRemotePlaybackOverrides" in source or "installRemotePlaybackOverrideObserver" in source:
+              raise SystemExit("Remote playback override hook remains in script")
+          if "remote_policy_write_blocked" in source or "remote_policy_reapplied_by_page" in source:
+              raise SystemExit("Legacy remote-policy override instrumentation remains")
+          if "remote_playback_disabled_by_page" not in source:
+              raise SystemExit("Safe page-policy check was not installed")
+
+          path.write_text(source)
+          print("FloatWeb will respect the page's remote playback setting; no property or attribute override remains.")
+          PY
+
       - name: Install XcodeGen
         shell: bash
         env:
