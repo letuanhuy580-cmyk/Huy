@@ -266,7 +266,31 @@ jobs:
             nl -ba "$PATCH_ROOT/patch_observer.py" | sed -n '500,550p' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          python3 "$PATCH_ROOT/patch_observer_build.py" "$DIAG_SOURCE" "$TEST_SOURCE"
+          if ! python3 "$PATCH_ROOT/patch_observer_build.py" "$DIAG_SOURCE" "$TEST_SOURCE"; then
+            echo "### Observer syntax context" >> "$GITHUB_STEP_SUMMARY"
+            python3 - "$DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+          marker = 'static let mediaProbeScript = #"""'
+          start = source.find(marker)
+          if start < 0:
+              print("mediaProbeScript declaration not found in modified Swift source")
+              raise SystemExit(0)
+          start = source.find("\\n", start) + 1
+          end = source.find('"""#', start)
+          if end < 0:
+              print("mediaProbeScript closing delimiter not found")
+              raise SystemExit(0)
+          js = source[start:end]
+          lines = js.splitlines()
+          print("Extracted mediaProbeScript line count:", len(lines))
+          for i in range(max(0, len(lines)-45), len(lines)):
+              print(f"{i+1:04d}: {lines[i]}")
+          PY
+            exit 1
+          fi
           echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
           echo "MP4/MSE test controller patched: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
 
