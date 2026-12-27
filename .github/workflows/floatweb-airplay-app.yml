@@ -640,12 +640,6 @@ jobs:
           with info_plist.open("rb") as stream:
               plist = plistlib.load(stream)
           plist.pop("AVInitialRouteSharingPolicy", None)
-          background_modes = plist.get("UIBackgroundModes", [])
-          if not isinstance(background_modes, list):
-              background_modes = []
-          if "audio" not in background_modes:
-              background_modes.append("audio")
-          plist["UIBackgroundModes"] = background_modes
           plist["UIFileSharingEnabled"] = True
           plist["LSSupportsOpeningDocumentsInPlace"] = True
           with info_plist.open("wb") as stream:
@@ -686,7 +680,6 @@ jobs:
           browser_source = browser.read_text()
           anchor = "            configuration.userContentController = controller"
           hook = """            configuration.allowsAirPlayForMediaPlayback = true
-            configuration.allowsPictureInPictureMediaPlayback = true
             configuration.userContentController = controller
             controller.add(AirPlayDiagnostics.shared, name: AirPlayDiagnostics.messageName)
             controller.addUserScript(WKUserScript(
