@@ -64,6 +64,16 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             controlsList: media && element instanceof HTMLVideoElement && element.controlsList ? Array.from(element.controlsList).join(",") : null,
             currentSrcKind: media && element instanceof HTMLVideoElement ? (() => { const value = element.currentSrc || element.src || ""; if (!value) return "empty"; try { return new URL(value, location.href).protocol.replace(":", ""); } catch (_) { return "unparseable"; } })() : null,
             currentSrcObjectKind: media && element instanceof HTMLVideoElement ? (objectURLKinds.get(source)?.kind || (source.startsWith("blob:") ? "blob_unclassified" : "not_blob")) : null,
+            currentSrcFormat: media && element instanceof HTMLVideoElement ? (() => {
+              const value = element.currentSrc || element.src || "";
+              if (!value) return "empty";
+              if (value.startsWith("blob:")) return objectURLKinds.get(value)?.kind || "blob_unclassified";
+              let pathname = value;
+              try { pathname = new URL(value, location.href).pathname.toLowerCase(); } catch (_) {}
+              if (/\\.m3u8$/i.test(pathname)) return "hls";
+              if (/\\.mp4$/i.test(pathname)) return "mp4";
+              return "direct_or_other";
+            })() : null,
             currentSrcObjectMimeType: media && element instanceof HTMLVideoElement ? (objectURLKinds.get(source)?.mimeType || "") : null,
             srcObjectKind: media && element instanceof HTMLVideoElement ? (() => {
               const object = element.srcObject;
@@ -648,7 +658,7 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             "videoCreationMethodsInstalled",
             "mediaObjectKind", "mediaObjectMimeType", "objectURLProbeInstalled",
             "mediaSourceAvailable", "managedMediaSourceAvailable",
-            "currentSrcObjectKind", "currentSrcObjectMimeType", "srcObjectKind",
+            "currentSrcObjectKind", "currentSrcObjectMimeType", "currentSrcFormat", "srcObjectKind",
             "sourceAlternativeSummary"
         ]
         var fields: [String: String] = [:]
