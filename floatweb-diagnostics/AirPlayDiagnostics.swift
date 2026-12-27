@@ -12,6 +12,7 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
     static let mediaProbeScript = #"""
     (() => {
       const bridgeName = "floatwebAirPlayDiagnostics";
+      const objectURLKinds = new Map();
       let nextMediaID = 0;
       const emit = (eventName, element, mediaEvent = null, extra = null) => {
         try {
@@ -62,6 +63,32 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             pageReadyState: document.readyState,
             controlsList: media && element instanceof HTMLVideoElement && element.controlsList ? Array.from(element.controlsList).join(",") : null,
             currentSrcKind: media && element instanceof HTMLVideoElement ? (() => { const value = element.currentSrc || element.src || ""; if (!value) return "empty"; try { return new URL(value, location.href).protocol.replace(":", ""); } catch (_) { return "unparseable"; } })() : null,
+            currentSrcObjectKind: media && element instanceof HTMLVideoElement ? (objectURLKinds.get(source)?.kind || (source.startsWith("blob:") ? "blob_unclassified" : "not_blob")) : null,
+            currentSrcObjectMimeType: media && element instanceof HTMLVideoElement ? (objectURLKinds.get(source)?.mimeType || "") : null,
+            srcObjectKind: media && element instanceof HTMLVideoElement ? (() => {
+              const object = element.srcObject;
+              if (!object) return "none";
+              try {
+                if (typeof window.ManagedMediaSource === "function" && object instanceof window.ManagedMediaSource) return "managed_media_source";
+                if (typeof window.MediaSource === "function" && object instanceof window.MediaSource) return "media_source";
+                if (typeof Blob !== "undefined" && object instanceof Blob) return "blob";
+                if (typeof MediaStream !== "undefined" && object instanceof MediaStream) return "media_stream";
+              } catch (_) {}
+              return "other";
+            })() : null,
+            sourceAlternativeSummary: media && element instanceof HTMLVideoElement ? (() => {
+              const counts = { hls: 0, mp4: 0, video: 0, other: 0 };
+              const candidates = Array.from(element.querySelectorAll("source"));
+              candidates.forEach(candidate => {
+                const type = String(candidate.getAttribute("type") || "").split(";")[0].trim().toLowerCase();
+                const candidateSrc = candidate.getAttribute("src") || "";
+                if (type.includes("mpegurl") || /\\.m3u8(?:$|[?#])/i.test(candidateSrc)) counts.hls++;
+                else if (type === "video/mp4" || /\\.mp4(?:$|[?#])/i.test(candidateSrc)) counts.mp4++;
+                else if (type.startsWith("video/")) counts.video++;
+                else counts.other++;
+              });
+              return "total:" + candidates.length + ",hls:" + counts.hls + ",mp4:" + counts.mp4 + ",video:" + counts.video + ",other:" + counts.other;
+            })() : null,
             playbackPickerAvailable: media && element instanceof HTMLVideoElement ? typeof element.webkitShowPlaybackTargetPicker === "function" : null,
             hasWirelessTarget: media && typeof element.webkitHasWirelessPlaybackTarget === "boolean" ? element.webkitHasWirelessPlaybackTarget : null,
             errorCode: media && element.error ? element.error.code : null,
@@ -79,7 +106,9 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
               "disabledVideoCount", "presentationMode",
               "htmlInsertionMethodsInstalled", "htmlSetterMethodsInstalled",
               "parserMethodsInstalled", "nodeInsertionMethodsInstalled",
-              "videoCreationMethodsInstalled"
+              "videoCreationMethodsInstalled",
+              "mediaObjectKind", "mediaObjectMimeType", "objectURLProbeInstalled",
+              "mediaSourceAvailable", "managedMediaSourceAvailable"
             ];
             allowedExtraKeys.forEach(key => {
               if (!Object.prototype.hasOwnProperty.call(extra, key)) return;
@@ -93,6 +122,52 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
           window.webkit.messageHandlers[bridgeName].postMessage(info);
         } catch (_) {}
       };
+      // Classify blob URLs without logging the URL, token, bytes, or request data.
+      const classifyURLObject = object => {
+        try {
+          if (typeof window.ManagedMediaSource === "function" && object instanceof window.ManagedMediaSource) return "managed_media_source";
+          if (typeof window.MediaSource === "function" && object instanceof window.MediaSource) return "media_source";
+          if (typeof Blob !== "undefined" && object instanceof Blob) return "blob";
+          if (typeof MediaStream !== "undefined" && object instanceof MediaStream) return "media_stream";
+        } catch (_) {}
+        return "other";
+      };
+      const installObjectURLProbe = () => {
+        try {
+          const descriptor = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+          if (!descriptor || typeof descriptor.value !== "function" || !descriptor.writable) return false;
+          if (descriptor.value.__floatWebObjectURLProbe === true) return true;
+          const original = descriptor.value;
+          const wrapped = function(object) {
+            const kind = classifyURLObject(object);
+            const mimeType = typeof Blob !== "undefined" && object instanceof Blob
+              ? String(object.type || "").slice(0, 100) : "";
+            const objectURL = Reflect.apply(original, this, [object]);
+            objectURLKinds.set(objectURL, { kind: kind, mimeType: mimeType });
+            if (objectURLKinds.size > 128) {
+              const oldest = objectURLKinds.keys().next().value;
+              objectURLKinds.delete(oldest);
+            }
+            emit("media.object_url_created", null, null, {
+              mediaObjectKind: kind,
+              mediaObjectMimeType: mimeType
+            });
+            return objectURL;
+          };
+          Object.defineProperty(wrapped, "__floatWebObjectURLProbe", { value: true });
+          Object.defineProperty(URL, "createObjectURL", { ...descriptor, value: wrapped });
+          emit("media.object_url_probe_ready", null, null, {
+            objectURLProbeInstalled: true,
+            mediaSourceAvailable: typeof window.MediaSource === "function",
+            managedMediaSourceAvailable: typeof window.ManagedMediaSource === "function"
+          });
+          return true;
+        } catch (_) {
+          emit("media.object_url_probe_ready", null, null, { objectURLProbeInstalled: false });
+          return false;
+        }
+      };
+      installObjectURLProbe();
       const watch = element => {
         if (!(element instanceof HTMLMediaElement) || element.dataset.floatwebAirPlayDiag === "1") return;
         element.dataset.floatwebAirPlayDiag = "1";
@@ -570,7 +645,11 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
             "insertionMethod", "nodeName", "policySource", "createdVideoCount",
             "disabledVideoCount", "presentationMode", "htmlInsertionMethodsInstalled",
             "htmlSetterMethodsInstalled", "parserMethodsInstalled", "nodeInsertionMethodsInstalled",
-            "videoCreationMethodsInstalled"
+            "videoCreationMethodsInstalled",
+            "mediaObjectKind", "mediaObjectMimeType", "objectURLProbeInstalled",
+            "mediaSourceAvailable", "managedMediaSourceAvailable",
+            "currentSrcObjectKind", "currentSrcObjectMimeType", "srcObjectKind",
+            "sourceAlternativeSummary"
         ]
         var fields: [String: String] = [:]
         for key in allowedKeys {
