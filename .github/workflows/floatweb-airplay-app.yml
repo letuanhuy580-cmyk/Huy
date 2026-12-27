@@ -123,6 +123,36 @@ jobs:
           print("FloatWeb will respect the page's remote playback setting; no property or attribute override remains.")
           PY
 
+      - name: Restore observer patcher source for diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH_ROOT="$RUNNER_TEMP/floatweb-observer-source"
+          mkdir -p "$PATCH_ROOT"
+          python3 - "$GITHUB_WORKSPACE/scripts/floatweb/patch_observer_bundle.tar.gz.b64" "$PATCH_ROOT" <<'PY'
+          import base64
+          import io
+          import sys
+          import tarfile
+          from pathlib import Path
+          payload = base64.b64decode(Path(sys.argv[1]).read_text().strip(), validate=True)
+          root = Path(sys.argv[2]).resolve()
+          with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+              members = archive.getmembers()
+              for member in members:
+                  (root / member.name).resolve().relative_to(root)
+              archive.extractall(root, members=members)
+          print("Observer patcher source extracted.")
+          PY
+
+      - name: Upload observer patcher source
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatWeb-observer-patcher-source
+          path: \${{ runner.temp }}/floatweb-observer-source/*.py
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Patch read-only AirPlay media observer into restored app source
         shell: bash
         run: |
