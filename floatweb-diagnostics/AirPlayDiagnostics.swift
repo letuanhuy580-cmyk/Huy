@@ -82,8 +82,8 @@ final class AirPlayDiagnostics: NSObject, WKScriptMessageHandler {
               candidates.forEach(candidate => {
                 const type = String(candidate.getAttribute("type") || "").split(";")[0].trim().toLowerCase();
                 const candidateSrc = candidate.getAttribute("src") || "";
-                if (type.includes("mpegurl") || /\\.m3u8(?:$|[?#])/i.test(candidateSrc)) counts.hls++;
-                else if (type === "video/mp4" || /\\.mp4(?:$|[?#])/i.test(candidateSrc)) counts.mp4++;
+                if (type.includes("mpegurl") || /\.m3u8(?:$|[?#])/i.test(candidateSrc)) counts.hls++;
+                else if (type === "video/mp4" || /\.mp4(?:$|[?#])/i.test(candidateSrc)) counts.mp4++;
                 else if (type.startsWith("video/")) counts.video++;
                 else counts.other++;
               });
