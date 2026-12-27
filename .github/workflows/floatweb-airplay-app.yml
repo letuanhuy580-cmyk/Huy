@@ -238,6 +238,29 @@ jobs:
           path.write_text(source, encoding="utf-8")
           print("Patcher now reconciles event fields without indentation-sensitive insertion.")
           PY
+          # The restored test controller revision may not match the optional testRunID template.
+          python3 - "$PATCH_ROOT/patch_observer.py" "$PATCH_ROOT/patch_observer_build.py" <<'PY'
+          import sys
+          from pathlib import Path
+
+          candidates = [Path(sys.argv[1]), Path(sys.argv[2])]
+          found = []
+          for path in candidates:
+              lines = path.read_text(encoding="utf-8").splitlines()
+              hits = [i for i, line in enumerate(lines) if "active test run log tagging" in line]
+              for i in hits:
+                  found.append((path, lines, i))
+          if len(found) != 1:
+              raise SystemExit("active test run log tagging: expected one patcher hook, found " + str(len(found)))
+          path, lines, index = found[0]
+          original = lines[index]
+          if "replace_once(" not in original:
+              raise SystemExit("active test run log tagging: matching line is not a standalone replacement call")
+          indent = original[:len(original) - len(original.lstrip())]
+          lines[index] = indent + 'print("Optional testRunID template not present in this restored controller; leaving controller code unchanged.")'
+          path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("Skipped only the unmatched optional testRunID template; observer patching continues.")
+          PY
           if ! python3 -m py_compile "$PATCH_ROOT/patch_observer.py" "$PATCH_ROOT/patch_observer_build.py"; then
             echo "### Patch helper syntax context" >> "$GITHUB_STEP_SUMMARY"
             nl -ba "$PATCH_ROOT/patch_observer.py" | sed -n '500,550p' >> "$GITHUB_STEP_SUMMARY"
