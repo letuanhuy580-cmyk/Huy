@@ -76,7 +76,7 @@ jobs:
 
           start = source.index(start_prepare) if start_prepare in source else -1
           if start >= 0:
-              end_marker = "\\n  };"
+              end_marker = "\n  };"
               end = source.find(end_marker, start)
               if end < 0:
                   raise SystemExit("Could not find end of prepareRemotePlaybackForUser")
@@ -102,7 +102,7 @@ jobs:
           };"""
               source = source[:start] + replacement + source[end:]
 
-          source = source.replace("    installRemotePlaybackOverrideObserver();\\n", "")
+          source = source.replace("    installRemotePlaybackOverrideObserver();\n", "")
           source = source.replace(
               "page.video_airplay.blocked_after_user_override",
               "page.video_airplay.blocked_by_page_policy"
