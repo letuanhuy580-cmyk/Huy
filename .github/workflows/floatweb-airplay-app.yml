@@ -219,6 +219,22 @@ jobs:
               raise SystemExit("extra-field patcher hook not found exactly once")
           source = source.replace(old_extras, new_extras, 1)
 
+          old_watch = '    script = replace_once(script, watch_old, watch_new, "read-only WeakSet watch")'
+          new_watch = "\n".join([
+              "    watch_token = 'const watch = element => {'",
+              "    scan_token = 'const scan = root => {'",
+              "    watch_pos = script.find(watch_token)",
+              "    scan_pos = script.find(scan_token, watch_pos if watch_pos >= 0 else 0)",
+              "    if watch_pos < 0 or scan_pos < 0:",
+              "        raise SystemExit('read-only WeakSet watch: could not locate watch/scan function boundaries')",
+              "    watch_start = script.rfind('\\n', 0, watch_pos) + 1",
+              "    scan_start = script.rfind('\\n', 0, scan_pos) + 1",
+              "    script = script[:watch_start] + watch_new.rstrip() + '\\n' + script[scan_start:]"
+          ])
+          if source.count(old_watch) != 1:
+              raise SystemExit("WeakMap watch patcher hook not found exactly once")
+          source = source.replace(old_watch, new_watch, 1)
+
           path.write_text(source, encoding="utf-8")
           print("Patcher now reconciles event fields without indentation-sensitive insertion.")
           PY
