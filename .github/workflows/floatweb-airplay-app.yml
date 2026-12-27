@@ -207,12 +207,12 @@ jobs:
               "        'previousCurrentTime', 'previousDuration', 'previousTotalVideoFrames',",
               "        'removalMethod', 'replacementDetected', 'testRunID'",
               "    ]",
-              "    missing_extra_keys = [key for key in required_extra_keys if ('\\\"' + key + '\\\"') not in extras_block and (\\\"'\\\" + key + \\\"'\\\") not in extras_block]",
+              "    missing_extra_keys = [key for key in required_extra_keys if ('\"' + key + '\"') not in extras_block and (\"'\" + key + \"'\") not in extras_block]",
               "    if missing_extra_keys:",
               "        prefix = script[:extras_end].rstrip()",
               "        if not prefix.endswith(','):",
               "            prefix += ','",
-              "        additions = '\\n' + ''.join('              \\\"' + key + '\\\",\\n' for key in missing_extra_keys)",
+              "        additions = '\\n' + ''.join('              \"' + key + '\",\\n' for key in missing_extra_keys)",
               "        script = prefix + additions + script[extras_end:]"
           ])
           if source.count(old_extras) != 1:
@@ -227,7 +227,7 @@ jobs:
             nl -ba "$PATCH_ROOT/patch_observer.py" | sed -n '500,550p' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-                    python3 "$PATCH_ROOT/patch_observer_build.py" "$DIAG_SOURCE" "$TEST_SOURCE"
+          python3 "$PATCH_ROOT/patch_observer_build.py" "$DIAG_SOURCE" "$TEST_SOURCE"
           echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
           echo "MP4/MSE test controller patched: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
 
