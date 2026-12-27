@@ -448,7 +448,7 @@ jobs:
             };
 
             const prepareRemotePlaybackForUser = video => {
-              if (!video) return { allowed: false, reason: "no_video" };
+              if (!video) return { allowed: false, reason: "no_video", removed: false };
               const legacyAirPlayDenied =
                 video.hasAttribute("x-webkit-wirelessvideoplaybackdisabled") ||
                 (video.getAttribute("x-webkit-airplay") || "").toLowerCase() === "deny" ||
@@ -457,21 +457,16 @@ jobs:
                 return { allowed: false, reason: "explicit_legacy_airplay_denial", removed: false };
               }
 
-              // Apply this only after the user explicitly requests AirPlay.
-              remotePlaybackOptIn = true;
-              const removed = video.hasAttribute("disableRemotePlayback") || video.disableRemotePlayback === true;
-              userRemotePlaybackOverrides.add(video);
-              if (removed) video.removeAttribute("disableRemotePlayback");
-              try { video.disableRemotePlayback = false; } catch (_) {}
-
-              const stillDisabled =
+              // Respect the page's remote-playback policy. MMS/MSE streams need a
+              // separate AirPlay-compatible URL; removing this flag cannot create one.
+              const pageDisabled =
                 video.hasAttribute("disableRemotePlayback") ||
                 video.disableRemotePlayback === true ||
                 video.webkitWirelessVideoPlaybackDisabled === true;
               return {
-                allowed: !stillDisabled,
-                reason: stillDisabled ? "wireless_playback_still_disabled" : "user_override_applied",
-                removed
+                allowed: !pageDisabled,
+                reason: pageDisabled ? "remote_playback_disabled_by_page" : "page_allows_remote_playback",
+                removed: false
               };
             };
 
@@ -603,11 +598,11 @@ jobs:
                 userActivation: activation
               });
               if (!remotePolicy.allowed) {
-                report("page.video_airplay.blocked_after_user_override", video, {
+                report("page.video_airplay.blocked_by_page_policy", video, {
                   reason: remotePolicy.reason
                 });
                 const label = button.querySelector("span");
-                if (label) label.textContent = "Không hỗ trợ";
+                if (label) label.textContent = "Trang chặn";
                 return;
               }
 
