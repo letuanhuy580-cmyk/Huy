@@ -149,7 +149,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: FloatWeb-observer-patcher-source
-          path: \${{ runner.temp }}/floatweb-observer-source/*.py
+          path: ${{ runner.temp }}/floatweb-observer-source/
           if-no-files-found: error
           retention-days: 7
 
