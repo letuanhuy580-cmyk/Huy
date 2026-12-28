@@ -24,7 +24,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 60
     env:
-      NATIVE_CAST_POC: ${{ github.event_name == 'push' }}
+      NATIVE_CAST_POC: ${{ github.event_name == 'workflow_dispatch' && inputs.native_cast_poc == true }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
