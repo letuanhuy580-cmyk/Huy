@@ -37,7 +37,7 @@ jobs:
           test -s /tmp/FloatWeb-authoritative-source/project.yml
           test -s /tmp/FloatWeb-authoritative-source/Sources/FloatWebApp/AirPlayDiagnostics.swift
           test -s /tmp/FloatWeb-authoritative-source/Sources/FloatWebApp/AirPlayDiagnosticsTestViewController.swift
-          tar -czf /tmp/FloatWeb-authoritative-source.tar.gz -C /tmp/FloatWeb-authoritative-source FloatWeb-fix-ui
+          tar -czf /tmp/FloatWeb-authoritative-source.tar.gz -C /tmp/FloatWeb-authoritative-source .
           shasum -a 256 /tmp/FloatWeb-authoritative-source.tar.gz
           find /tmp/FloatWeb-authoritative-source/Sources/FloatWebApp -maxdepth 2 -type f | sort | head -200
       - name: Upload authoritative restored source
