@@ -135,7 +135,7 @@ public final class NativeCastCoordinator {
             }
         }
 
-        timeControlObservation = nativePlayer.observe(\\.timeControlStatus, options: [.old, .new]) {
+        timeControlObservation = nativePlayer.observe(\.timeControlStatus, options: [.old, .new]) {
             [weak self, weak nativePlayer] _, change in
             guard let newStatus = change.newValue else { return }
             let oldStatus = change.oldValue
