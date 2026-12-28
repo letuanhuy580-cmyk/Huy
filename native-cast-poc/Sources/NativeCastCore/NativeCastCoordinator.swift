@@ -30,7 +30,7 @@ public final class NativeCastCoordinator {
     public init(
         identity: NativeCastIdentity,
         emitLine: @escaping (String) -> Void,
-        appState: @escaping () -> NativeCastAppState = { .active }
+        appState: @escaping () -> NativeCastAppState
     ) {
         self.identity = identity
         self.emitLine = emitLine
@@ -98,24 +98,27 @@ public final class NativeCastCoordinator {
         observer.start()
 
         playerStatusObservation = nativePlayer.observe(\.status, options: [.initial, .new]) {
-            [weak self, weak nativePlayer] player, _ in
-            guard player.status == .failed else { return }
-            let error = player.error as NSError?
+            [weak self, weak nativePlayer] observedPlayer, change in
+            // KVO may arrive off the main actor. Inspect only immutable newValue here.
+            guard change.newValue == .failed else { return }
             Task { @MainActor [weak self, weak nativePlayer] in
                 guard let self, let nativePlayer, self.player === nativePlayer else { return }
-                self.handleFailure(error: error ?? nativePlayer.currentItem?.error as NSError?
-                    ?? Self.fallbackFailureError())
+                let error = nativePlayer.error as NSError?
+                    ?? nativePlayer.currentItem?.error as NSError?
+                    ?? Self.fallbackFailureError()
+                self.handleFailure(error: error)
             }
         }
 
         itemStatusObservation = item.observe(\.status, options: [.initial, .new]) {
-            [weak self, weak nativePlayer, weak item] observedItem, _ in
-            guard observedItem.status == .failed else { return }
-            let error = observedItem.error as NSError?
+            [weak self, weak nativePlayer, weak item] observedItem, change in
+            // Do not read observedItem.error or status on the KVO callback queue.
+            guard change.newValue == .failed else { return }
             Task { @MainActor [weak self, weak nativePlayer, weak item] in
                 guard let self, let nativePlayer, let item,
                       self.player === nativePlayer, self.playerItem === item else { return }
-                self.handleFailure(error: error ?? Self.fallbackFailureError())
+                let error = item.error as NSError? ?? Self.fallbackFailureError()
+                self.handleFailure(error: error)
             }
         }
 
@@ -157,6 +160,31 @@ public final class NativeCastCoordinator {
             emit(.stateChanged(identity, state))
         }
         status = .failed
+    }
+
+    /// Records app lifecycle/interruption transitions using the caller's
+    /// real UIApplication state and a stable notification reason.
+    public func recordAppLifecycleChange(reason: String) {
+        guard let currentPlayer = player else { return }
+        let playbackState: NativeCastPlayerState
+        switch currentPlayer.timeControlStatus {
+        case .playing: playbackState = .playing
+        case .waitingToPlayAtSpecifiedRate: playbackState = .waiting
+        case .paused: playbackState = .paused
+        @unknown default: playbackState = .preparing
+        }
+        let state = try? NativeCastStateChange(
+            fromState: playbackState,
+            toState: playbackState,
+            playerStatus: Self.playerStatusName(currentPlayer.status),
+            itemStatus: Self.itemStatusName(playerItem?.status ?? .unknown),
+            timeControlStatus: Self.timeControlStatusName(currentPlayer.timeControlStatus),
+            currentTimeSec: currentPlayer.currentTime().seconds.isFinite
+                ? currentPlayer.currentTime().seconds : nil,
+            appState: appState(),
+            reason: reason
+        )
+        if let state { emit(.stateChanged(identity, state)) }
     }
 
     public func stop() {

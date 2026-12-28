@@ -21,7 +21,7 @@ final class NativeCastCoordinatorTests: XCTestCase {
 
     func testFeatureFlagDefaultsOffAndCoordinatorIsNoOp() {
         var lines: [String] = []
-        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
 
         let result = coordinator.start(probe: acceptedProbe())
 
@@ -32,7 +32,7 @@ final class NativeCastCoordinatorTests: XCTestCase {
 
     func testStartCreatesPlayerOnlyAfterAcceptedClassificationAndStopReleasesIt() {
         var lines: [String] = []
-        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
 
         XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
         XCTAssertNotNil(coordinator.player)
@@ -52,7 +52,7 @@ final class NativeCastCoordinatorTests: XCTestCase {
 
     func testRepeatedStartDoesNotCreateSecondPlayerOrDuplicateEvents() {
         var lines: [String] = []
-        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
 
         _ = coordinator.start(probe: acceptedProbe(), featureEnabled: true)
         let firstPlayer = coordinator.player
@@ -66,7 +66,7 @@ final class NativeCastCoordinatorTests: XCTestCase {
 
     func testRejectedSourceDoesNotCreatePlayerOrStartObservation() {
         var lines: [String] = []
-        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
         let rejected = NativeCastSourceProbe(
             candidateURL: "blob:https://media.example.test/opaque",
             providerPermission: .allowed,
@@ -83,7 +83,7 @@ final class NativeCastCoordinatorTests: XCTestCase {
 
     func testDisabledFlagDoesNotEmitTelemetryOrTouchPlayer() {
         var lines: [String] = []
-        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
 
         _ = coordinator.start(probe: acceptedProbe(), featureEnabled: false)
         coordinator.stop()
@@ -95,7 +95,7 @@ final class NativeCastCoordinatorTests: XCTestCase {
 
     func testDisablingFlagDuringActiveSessionTearsDownAndEmitsStoppedBeforeDisabled() {
         var lines: [String] = []
-        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
         XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
         XCTAssertNotNil(coordinator.player)
 
@@ -113,7 +113,7 @@ final class NativeCastCoordinatorTests: XCTestCase {
 
     func testFailureTelemetryIncludesErrorDomainAndCodeAndIsDeduplicated() {
         var lines: [String] = []
-        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
         XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
 
         let error = NSError(domain: "TestMediaDomain", code: 410)
@@ -130,9 +130,31 @@ final class NativeCastCoordinatorTests: XCTestCase {
         coordinator.stop()
     }
 
+    func testLifecycleChangeRecordsInjectedAppStateAndReason() {
+        var lines: [String] = []
+        var currentAppState: NativeCastAppState = .active
+        let coordinator = NativeCastCoordinator(
+            identity: identity,
+            emitLine: { lines.append($0) },
+            appState: { currentAppState }
+        )
+        XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
+
+        currentAppState = .background
+        coordinator.recordAppLifecycleChange(reason: "UIApplication.didEnterBackground")
+
+        let lifecycleLine = lines.first {
+            $0.contains("event=native_cast.state_changed") &&
+            $0.contains("reason=UIApplication.didEnterBackground")
+        }
+        XCTAssertNotNil(lifecycleLine)
+        XCTAssertTrue(lifecycleLine?.contains("appState=background") == true)
+        coordinator.stop()
+    }
+
     func testStopIsIdempotentAndReleasesCoordinatorOwnedPlayerAndItem() {
         var lines: [String] = []
-        var coordinator: NativeCastCoordinator? = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        var coordinator: NativeCastCoordinator? = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
         weak var weakCoordinator = coordinator
         XCTAssertEqual(coordinator?.start(probe: acceptedProbe(), featureEnabled: true), .started)
 

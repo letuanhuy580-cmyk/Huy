@@ -30,6 +30,7 @@ No URL, query, token, cookie, authorization header, or media credential is passe
 - Stop invalidates KVO before releasing the player.
 - The observer generation check rejects callbacks queued by an earlier lifecycle.
 - The external-playback event reports the AVPlayer property only. It is not proof that video frames reached a physical TV.
+- The app-state provider is mandatory; production callers must inject real UIApplication state. Call recordAppLifecycleChange(reason:) for lifecycle/interruption notifications so state-change telemetry includes actual appState and a stable reason.
 - No AVAudioSession configuration or route mutation is performed.
 
 ## Verification
