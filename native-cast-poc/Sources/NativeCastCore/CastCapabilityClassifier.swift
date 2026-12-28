@@ -61,6 +61,12 @@ public enum CastCapabilityClassifier {
             return rejected(scheme: scheme, host: host, reason: "invalid_or_missing_url")
         }
 
+        // A direct remote media URL must identify a real network host. Reject
+        // hostless HTTPS URLs before MIME/type classification can accept them.
+        guard let validHost = components.host, !validHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return rejected(scheme: urlScheme, host: nil, reason: "missing_or_invalid_host")
+        }
+
         let pathExtension = URL(fileURLWithPath: components.path).pathExtension.lowercased()
         let mime = (probe.mimeType ?? "")
             .split(separator: ";", maxSplits: 1)
@@ -76,14 +82,14 @@ public enum CastCapabilityClassifier {
                     mime == "audio/mpegurl" {
             kind = .hlsDirect
         } else {
-            return rejected(scheme: urlScheme, host: host, reason: "unsupported_media_type")
+            return rejected(scheme: urlScheme, host: validHost, reason: "unsupported_media_type")
         }
 
         guard urlScheme == "https" else {
             return NativeCastSourceClassification(
                 sourceKind: kind,
                 sourceScheme: urlScheme,
-                sourceHost: host,
+                sourceHost: validHost,
                 accepted: false,
                 classificationReason: "https_required"
             )
@@ -93,7 +99,7 @@ public enum CastCapabilityClassifier {
             return NativeCastSourceClassification(
                 sourceKind: kind,
                 sourceScheme: urlScheme,
-                sourceHost: host,
+                sourceHost: validHost,
                 accepted: false,
                 classificationReason: probe.providerPermission == .denied
                     ? "provider_denied_external_playback"
@@ -105,7 +111,7 @@ public enum CastCapabilityClassifier {
             return NativeCastSourceClassification(
                 sourceKind: kind,
                 sourceScheme: urlScheme,
-                sourceHost: host,
+                sourceHost: validHost,
                 accepted: false,
                 classificationReason: probe.pagePolicy == .denied
                     ? "page_policy_denied"
@@ -116,7 +122,7 @@ public enum CastCapabilityClassifier {
         return NativeCastSourceClassification(
             sourceKind: kind,
             sourceScheme: urlScheme,
-            sourceHost: host,
+            sourceHost: validHost,
             accepted: true,
             classificationReason: kind == .mp4Direct ? "https_mp4_direct" : "https_hls_direct"
         )

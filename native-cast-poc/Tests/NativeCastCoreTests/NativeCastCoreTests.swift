@@ -34,6 +34,21 @@ final class NativeCastCoreTests: XCTestCase {
         XCTAssertEqual(result.sourceKind, .hlsDirect)
     }
 
+    func testHTTPSWithoutHostIsRejectedAsUnsupported() {
+        for candidate in ["https:///movie.mp4", "https://", "https:/movie.mp4"] {
+            let result = CastCapabilityClassifier.classify(NativeCastSourceProbe(
+                candidateURL: candidate,
+                mimeType: "video/mp4",
+                providerPermission: .allowed,
+                pagePolicy: .allowed
+            ))
+            XCTAssertFalse(result.accepted, "Unexpected acceptance for: \(candidate)")
+            XCTAssertEqual(result.sourceKind, .unsupportedOrUnknown)
+            XCTAssertNil(result.sourceHost)
+            XCTAssertEqual(result.classificationReason, "missing_or_invalid_host")
+        }
+    }
+
     func testBlobAndManagedMediaSourceAreRejectedBeforePlayerCreation() {
         let blob = CastCapabilityClassifier.classify(NativeCastSourceProbe(
             candidateURL: "blob:https://media.example.test/opaque-id",
@@ -127,6 +142,60 @@ final class NativeCastCoreTests: XCTestCase {
             XCTAssertTrue(line.contains("castSessionID=CAST-A"))
             XCTAssertFalse(line.contains("secret-value"))
             XCTAssertFalse(line.contains("?token="))
+        }
+    }
+
+    func testTelemetryEscapesUntrustedValuesAndKeepsAudioRouteArrayOnOneField() throws {
+        let hostile = "reason with spaces=and\nnew\rline☃"
+        let state = try NativeCastStateChange(
+            fromState: .playing,
+            toState: .failed,
+            playerStatus: "failed",
+            itemStatus: "failed",
+            timeControlStatus: "paused",
+            appState: .active,
+            reason: hostile,
+            error: NativeCastErrorInfo(domain: "Domain With=Equals\nAndCR\r☃", code: -42)
+        )
+        let stateLine = NativeCastEvent.stateChanged(identity, state)
+            .serializedLine(timestamp: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertTrue(stateLine.contains("reason=reason%20with%20spaces%3Dand%0Anew%0Dline"))
+        XCTAssertTrue(stateLine.contains("errorDomain=Domain%20With%3DEquals%0AAndCR%0D"))
+        XCTAssertTrue(stateLine.contains("errorCode=-42"))
+        XCTAssertEqual(stateLine.filter { $0 == "\n" }.count, 1)
+
+        let seek = try NativeCastSeekResult(
+            seekID: "SEEK-HOSTILE",
+            requestedTimeSec: 30,
+            actualTimeSec: nil,
+            outcome: .cancelled,
+            elapsedMs: 10,
+            timeControlStatus: "waiting",
+            cancellationReason: "cancelled because=overlap\nsecond line\rthird"
+        )
+        let seekLine = NativeCastEvent.seekResult(identity, seek)
+            .serializedLine(timestamp: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertTrue(seekLine.contains("cancellationReason=cancelled%20because%3Doverlap%0Asecond%20line%0Dthird"))
+        XCTAssertEqual(seekLine.filter { $0 == "\n" }.count, 1)
+
+        let external = NativeCastExternalPlaybackChange(
+            active: false,
+            trigger: "property change",
+            audioRouteOutputs: ["Speaker", "AirPlay", "Living Room=TV\n"],
+            playerStatus: "ready",
+            timeControlStatus: "paused",
+            appState: .active
+        )
+        let externalLine = NativeCastEvent.externalPlaybackActive(identity, external)
+            .serializedLine(timestamp: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertTrue(externalLine.contains("audioRouteOutputs=AirPlay,Living%20Room%3DTV%0A,Speaker"))
+        XCTAssertFalse(externalLine.contains("audioRouteOutputs=AirPlay, Living"))
+        XCTAssertEqual(externalLine.filter { $0 == "\n" }.count, 1)
+
+        // Every whitespace-delimited token after the event header must remain key=value.
+        for line in [stateLine, seekLine, externalLine] {
+            let fields = line.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+            XCTAssertTrue(fields.dropFirst(2).allSatisfy { $0.contains("=") })
         }
     }
 
