@@ -55,6 +55,23 @@ jobs:
           test -s "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift"
           test -s "$APP_ROOT/Sources/FloatWebApp/VideoAirPlayScript.swift"
 
+      - name: Archive authoritative restored source for Native Cast integration inspection
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_ROOT="$RUNNER_TEMP/FloatWeb-fix-ui"
+          test -s "$APP_ROOT/project.yml"
+          mkdir -p "$RUNNER_TEMP/native-cast-inspection"
+          tar -czf "$RUNNER_TEMP/native-cast-inspection/FloatWeb-restored-source.tar.gz" -C "$RUNNER_TEMP" FloatWeb-fix-ui
+          shasum -a 256 "$RUNNER_TEMP/native-cast-inspection/FloatWeb-restored-source.tar.gz"
+      - name: Upload authoritative restored source for Native Cast integration inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatWeb-authoritative-restored-source
+          path: ${{ runner.temp }}/native-cast-inspection/FloatWeb-restored-source.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Respect page remote playback policy
         shell: bash
         run: |
