@@ -42,7 +42,8 @@ public final class NativeCastCoordinator {
     /// source_classified telemetry and never changes status, player, or item.
     @discardableResult
     public func evaluateSource(_ probe: NativeCastSourceProbe) -> NativeCastSourceClassification {
-        let classification = evaluateSource(probe)
+        let classification = CastCapabilityClassifier.classify(probe)
+        emit(.sourceClassified(identity, classification))
         return classification
     }
 
@@ -66,8 +67,7 @@ public final class NativeCastCoordinator {
             return status
         }
 
-        let classification = CastCapabilityClassifier.classify(probe)
-        emit(.sourceClassified(identity, classification))
+        let classification = evaluateSource(probe)
 
         guard classification.accepted,
               let rawURL = probe.candidateURL,
