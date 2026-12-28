@@ -5,6 +5,12 @@ on:
     branches:
       - floatweb-airplay-app
   workflow_dispatch:
+    inputs:
+      native_cast_poc:
+        description: "Include the isolated Native Cast Debug panel (Debug configuration only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,6 +23,8 @@ jobs:
   build:
     runs-on: macos-15-intel
     timeout-minutes: 60
+    env:
+      NATIVE_CAST_POC: ${{ github.event_name == 'workflow_dispatch' && inputs.native_cast_poc == true }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -54,23 +62,6 @@ jobs:
           test -s "$APP_ROOT/project.yml"
           test -s "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift"
           test -s "$APP_ROOT/Sources/FloatWebApp/VideoAirPlayScript.swift"
-
-      - name: Archive authoritative restored source for Native Cast integration inspection
-        shell: bash
-        run: |
-          set -euo pipefail
-          APP_ROOT="$RUNNER_TEMP/FloatWeb-fix-ui"
-          test -s "$APP_ROOT/project.yml"
-          mkdir -p "$RUNNER_TEMP/native-cast-inspection"
-          tar -czf "$RUNNER_TEMP/native-cast-inspection/FloatWeb-restored-source.tar.gz" -C "$RUNNER_TEMP" FloatWeb-fix-ui
-          shasum -a 256 "$RUNNER_TEMP/native-cast-inspection/FloatWeb-restored-source.tar.gz"
-      - name: Upload authoritative restored source for Native Cast integration inspection
-        uses: actions/upload-artifact@v4
-        with:
-          name: FloatWeb-authoritative-restored-source
-          path: ${{ runner.temp }}/native-cast-inspection/FloatWeb-restored-source.tar.gz
-          if-no-files-found: error
-          retention-days: 1
 
       - name: Respect page remote playback policy
         shell: bash
@@ -345,6 +336,16 @@ jobs:
           echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
           echo "MP4/MSE test controller patched: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Inject isolated Native Cast Debug harness
+        if: ${{ env.NATIVE_CAST_POC == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile "$GITHUB_WORKSPACE/scripts/floatweb/patch_native_cast_build.py"
+          python3 "$GITHUB_WORKSPACE/scripts/floatweb/patch_native_cast_build.py" \
+            "$RUNNER_TEMP/FloatWeb-fix-ui" \
+            "$GITHUB_WORKSPACE/scripts/floatweb/native-cast"
+
       - name: Install XcodeGen
         shell: bash
         env:
@@ -366,10 +367,13 @@ jobs:
           cd "$APP_ROOT"
           xcodebuild -version
           xcodegen generate --spec project.yml
+          BUILD_CONFIGURATION=Release
+          if [[ "$NATIVE_CAST_POC" == "true" ]]; then BUILD_CONFIGURATION=Debug; fi
+          echo "Building configuration: $BUILD_CONFIGURATION (native_cast_poc=$NATIVE_CAST_POC)"
           xcodebuild \
             -project FloatWeb.xcodeproj \
             -scheme FloatWeb \
-            -configuration Release \
+            -configuration "$BUILD_CONFIGURATION" \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
@@ -403,7 +407,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/FloatWeb.app"
+          BUILD_CONFIGURATION=Release
+          if [[ "$NATIVE_CAST_POC" == "true" ]]; then BUILD_CONFIGURATION=Debug; fi
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/${BUILD_CONFIGURATION}-iphoneos/FloatWeb.app"
           test -s "$APP/FloatWeb"
           plutil -lint "$APP/Info.plist"
           mkdir -p "$RUNNER_TEMP/package/Payload"
