@@ -35,8 +35,12 @@ jobs:
           mkdir -p /tmp/FloatWeb-authoritative-source
           tar -xJf /tmp/FloatWeb-UI-source.tar.xz -C /tmp/FloatWeb-authoritative-source
           test -s /tmp/FloatWeb-authoritative-source/project.yml
-          test -s /tmp/FloatWeb-authoritative-source/Sources/FloatWebApp/AirPlayDiagnostics.swift
-          test -s /tmp/FloatWeb-authoritative-source/Sources/FloatWebApp/AirPlayDiagnosticsTestViewController.swift
+          DIAG_SOURCE="$(find /tmp/FloatWeb-authoritative-source -type f -name 'AirPlayDiagnostics.swift' -print -quit)"
+          TEST_SOURCE="$(find /tmp/FloatWeb-authoritative-source -type f -name 'AirPlayDiagnosticsTestViewController.swift' -print -quit)"
+          test -n "$DIAG_SOURCE" && test -s "$DIAG_SOURCE"
+          test -n "$TEST_SOURCE" && test -s "$TEST_SOURCE"
+          echo "Authoritative diagnostics source: $DIAG_SOURCE"
+          echo "Authoritative test controller source: $TEST_SOURCE"
           tar -czf /tmp/FloatWeb-authoritative-source.tar.gz -C /tmp/FloatWeb-authoritative-source .
           shasum -a 256 /tmp/FloatWeb-authoritative-source.tar.gz
           find /tmp/FloatWeb-authoritative-source/Sources/FloatWebApp -maxdepth 2 -type f | sort | head -200
