@@ -4,14 +4,7 @@ This branch is intentionally separate from the shipping browser and from Claude'
 
 ## Scope
 
-Stage 1 contains only the typed telemetry contract and fail-closed source classifier. It does not add an AVPlayer screen, alter the WKWebView player, modify page remote-playback policy, proxy media, or create an AVPlayer instance.
-
-The four events are:
-
-- `native_cast.source_classified`
-- `native_cast.state_changed`
-- `native_cast.external_playback_active`
-- `native_cast.seek_result`
+Stage 1 contains only the typed telemetry contract, fail-closed source classifier, and a deterministic external-playback observation seam. It does not add an AVPlayer screen, alter the WKWebView player, modify page remote-playback policy, proxy media, install KVO, or create an AVPlayer instance.
 
 ## Locked conventions
 
@@ -26,12 +19,18 @@ The four events are:
 - Direct MP4/HLS sources are accepted only over HTTPS, with explicit provider permission and a page policy that permits external playback or is not applicable.
 - `blob:`, ManagedMediaSource/MSE, unknown permission, explicit page denial, and hostless URLs fail closed. Rejection must occur before a caller creates AVPlayer.
 
-## Stage 1.1 hardening checks
+## Stage 1.1 hardening
 
 - Hostless HTTPS media candidates classify as `unsupported_or_unknown` and are rejected.
 - Telemetry tests exercise spaces, equals signs, LF, CR, and non-ASCII characters in free-form values.
 - Multiple audio route outputs remain a single comma-delimited, percent-escaped `audioRouteOutputs` value.
-- External playback observation is not inferred from the audio route.
+
+## Stage 1.2 observation seam
+
+- `NativeExternalPlaybackStateProviding` exposes only the read-only external-playback boolean.
+- `NativeExternalPlaybackObservationAdapter` reports the initial state and subsequent changes, suppressing duplicate values.
+- A deterministic mock verifies `false → true → false`.
+- This layer does not install KVO and does not infer video playback from `audioRouteOutputs`. A future iOS integration must bind the provider directly to `AVPlayer.isExternalPlaybackActive` and retain a separately testable seam.
 
 ## Verify
 
@@ -41,4 +40,4 @@ Run:
 swift test --package-path native-cast-poc
 ```
 
-The package is Foundation-only so the contract and classifier can be tested on a macOS runner before adding UIKit/AVFoundation UI code.
+The package is Foundation-only so the contract, classifier, and observation seam can be tested on a macOS runner before adding UIKit/AVFoundation integration.
