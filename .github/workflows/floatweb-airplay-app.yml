@@ -166,10 +166,12 @@ jobs:
         run: |
           set -euo pipefail
           APP_ROOT="$RUNNER_TEMP/FloatWeb-fix-ui"
-          DIAG_SOURCE="$(find "$APP_ROOT" -type f -name 'AirPlayDiagnostics.swift' -print -quit)"
-          TEST_SOURCE="$(find "$APP_ROOT" -type f -name 'AirPlayDiagnosticsTestViewController.swift' -print -quit)"
-          test -n "$DIAG_SOURCE" && test -s "$DIAG_SOURCE"
-          test -n "$TEST_SOURCE" && test -s "$TEST_SOURCE"
+          # Patch the exact compiled sources also consumed by Native Cast injection.
+          # Avoid find-first selecting a stale duplicate elsewhere in the restored archive.
+          DIAG_SOURCE="$APP_ROOT/Sources/FloatWebApp/AirPlayDiagnostics.swift"
+          TEST_SOURCE="$APP_ROOT/Sources/FloatWebApp/AirPlayDiagnosticsTestViewController.swift"
+          test -s "$DIAG_SOURCE"
+          test -s "$TEST_SOURCE"
 
           PATCH_ROOT="$RUNNER_TEMP/floatweb-observer-patch"
           mkdir -p "$PATCH_ROOT"
@@ -333,8 +335,11 @@ jobs:
           echo "---- End observer syntax context ----"
           exit 1
           fi
+          grep -Fq "private var testRunID: String?" "$TEST_SOURCE" || { echo "ERROR: compiled test controller lacks testRunID" >&2; exit 1; }
+          grep -Fq "beginTestRun(mode: mode.logValue)" "$TEST_SOURCE" || { echo "ERROR: compiled test controller does not start an isolated test run" >&2; exit 1; }
+          grep -Fq "endTestRun(runID: testRunID)" "$TEST_SOURCE" || { echo "ERROR: compiled test controller does not end its isolated test run" >&2; exit 1; }
           echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
-          echo "MP4/MSE test controller patched: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
+          echo "MP4/MSE test controller patched and testRunID verified: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Inject isolated Native Cast Debug harness
         if: ${{ env.NATIVE_CAST_POC == 'true' }}
