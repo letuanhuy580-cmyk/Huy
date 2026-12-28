@@ -313,8 +313,7 @@ jobs:
           exit 1
           fi
           # Idempotent fallback: enforce isolated test-run identity on the exact compiled controller.
-          # The observer patcher normally applies these changes; this covers archive revisions
-          # whose Swift formatting differs from its original replacement anchors.
+          # The observer patcher normally applies these changes; this also handles harmless Swift formatting drift.
           python3 - "$TEST_SOURCE" <<'PY'
           import re
           import sys
@@ -324,46 +323,56 @@ jobs:
           source = path.read_text(encoding="utf-8")
 
           if "private var testRunID: String?" not in source:
-              pattern = r"(?m)^([ \\t]*)private var mode: TestMode = \.directMP4[ \\t]*$"
-              source, count = re.subn(
-                  pattern,
-                  lambda match: match.group(0) + "\\n" + match.group(1) + "private var testRunID: String?",
+              property_pattern = re.compile(r"(?m)^(?P<i>[ \\t]*)private var mode: TestMode = \.directMP4[ \\t]*$")
+              source, count = property_pattern.subn(
+                  lambda m: m.group(0) + "\\n" + m.group("i") + "private var testRunID: String?",
                   source,
                   count=1
               )
               if count != 1:
-                  raise SystemExit("testRunID fallback: could not find exactly one TestMode property")
+                  raise SystemExit("testRunID fallback: expected one TestMode property anchor")
 
-          begin_anchor = """        webView?.navigationDelegate = nil
-                  webView?.stopLoading()
-                  webView?.removeFromSuperview()
-
-                  let contentController = WKUserContentController()"""
-          begin_replacement = """        webView?.navigationDelegate = nil
-                  webView?.stopLoading()
-                  webView?.removeFromSuperview()
-
-                  // Isolate each diagnostic mode and correlate native + WebKit events.
-                  testRunID = AirPlayDiagnostics.shared.beginTestRun(mode: mode.logValue)
-                  let contentController = WKUserContentController()"""
           if "beginTestRun(mode: mode.logValue)" not in source:
-              if source.count(begin_anchor) != 1:
-                  raise SystemExit("testRunID fallback: could not find controller setup anchor")
-              source = source.replace(begin_anchor, begin_replacement, 1)
+              setup_pattern = re.compile(
+                  r"(?m)^(?P<i>[ \\t]*)webView\\?\\.navigationDelegate = nil\\n"
+                  r"(?P=i)webView\\?\\.stopLoading\\(\\)\\n"
+                  r"(?P=i)webView\\?\\.removeFromSuperview\\(\\)\\n"
+                  r"\\n"
+                  r"(?P=i)let contentController = WKUserContentController\\(\\)"
+              )
+              def insert_begin(match):
+                  i = match.group("i")
+                  return (
+                      i + "webView?.navigationDelegate = nil\\n" +
+                      i + "webView?.stopLoading()\\n" +
+                      i + "webView?.removeFromSuperview()\\n\\n" +
+                      i + "// Isolate this diagnostic run for native + WebKit event correlation.\\n" +
+                      i + "testRunID = AirPlayDiagnostics.shared.beginTestRun(mode: mode.logValue)\\n" +
+                      i + "let contentController = WKUserContentController()"
+                  )
+              source, count = setup_pattern.subn(insert_begin, source, count=1)
+              if count != 1:
+                  raise SystemExit("testRunID fallback: expected one controller setup anchor")
 
-          deinit_anchor = """    deinit {
-                  webView?.navigationDelegate = nil
-                  webView?.stopLoading()
-              }"""
-          deinit_replacement = """    deinit {
-                  webView?.navigationDelegate = nil
-                  webView?.stopLoading()
-                  if let testRunID { AirPlayDiagnostics.shared.endTestRun(runID: testRunID) }
-              }"""
           if "endTestRun(runID: testRunID)" not in source:
-              if source.count(deinit_anchor) != 1:
-                  raise SystemExit("testRunID fallback: could not find deinit anchor")
-              source = source.replace(deinit_anchor, deinit_replacement, 1)
+              deinit_pattern = re.compile(
+                  r"(?m)^(?P<i>[ \\t]*)deinit \\{\\n"
+                  r"(?P<body>[ \\t]*)webView\\?\\.navigationDelegate = nil\\n"
+                  r"(?P=body)webView\\?\\.stopLoading\\(\\)\\n"
+                  r"(?P=i)\\}"
+              )
+              def insert_end(match):
+                  i, body = match.group("i"), match.group("body")
+                  return (
+                      i + "deinit {\\n" +
+                      body + "webView?.navigationDelegate = nil\\n" +
+                      body + "webView?.stopLoading()\\n" +
+                      body + "if let testRunID { AirPlayDiagnostics.shared.endTestRun(runID: testRunID) }\\n" +
+                      i + "}"
+                  )
+              source, count = deinit_pattern.subn(insert_end, source, count=1)
+              if count != 1:
+                  raise SystemExit("testRunID fallback: expected one deinit anchor")
 
           required = (
               "private var testRunID: String?",
