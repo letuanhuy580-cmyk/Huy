@@ -166,10 +166,13 @@ final class NativeExternalPlaybackKVOObserverTests: XCTestCase {
         await drainMainActorTasks()
         player.isExternalPlaybackActive = true
         observer.stop()
+        player.isExternalPlaybackActive = false
         observer.start()
         await drainMainActorTasks()
 
-        XCTAssertEqual(observed, [false, true])
+        // The queued "true" from the old generation must be discarded.
+        // Only the new generation's initial "false" should be delivered.
+        XCTAssertEqual(observed, [false, false])
         observer.stop()
     }
 }
