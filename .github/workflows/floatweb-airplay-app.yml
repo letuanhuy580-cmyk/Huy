@@ -323,9 +323,9 @@ jobs:
           source = path.read_text(encoding="utf-8")
 
           if "private var testRunID: String?" not in source:
-              property_pattern = re.compile(r"(?m)^(?P<i>[ \\t]*)private var mode: TestMode = \.directMP4[ \\t]*$")
+              property_pattern = re.compile(r"(?m)^(?P<i>[ \t]*)private var mode: TestMode = \.directMP4[ \t]*$")
               source, count = property_pattern.subn(
-                  lambda m: m.group(0) + "\\n" + m.group("i") + "private var testRunID: String?",
+                  lambda m: m.group(0) + "\n" + m.group("i") + "private var testRunID: String?",
                   source,
                   count=1
               )
@@ -334,20 +334,20 @@ jobs:
 
           if "beginTestRun(mode: mode.logValue)" not in source:
               setup_pattern = re.compile(
-                  r"(?m)^(?P<i>[ \\t]*)webView\\?\\.navigationDelegate = nil\\n"
-                  r"(?P=i)webView\\?\\.stopLoading\\(\\)\\n"
-                  r"(?P=i)webView\\?\\.removeFromSuperview\\(\\)\\n"
-                  r"\\n"
-                  r"(?P=i)let contentController = WKUserContentController\\(\\)"
+                  r"(?m)^(?P<i>[ \t]*)webView\?\.navigationDelegate = nil\n"
+                  r"(?P=i)webView\?\.stopLoading\(\)\n"
+                  r"(?P=i)webView\?\.removeFromSuperview\(\)\n"
+                  r"\n"
+                  r"(?P=i)let contentController = WKUserContentController\(\)"
               )
               def insert_begin(match):
                   i = match.group("i")
                   return (
-                      i + "webView?.navigationDelegate = nil\\n" +
-                      i + "webView?.stopLoading()\\n" +
-                      i + "webView?.removeFromSuperview()\\n\\n" +
-                      i + "// Isolate this diagnostic run for native + WebKit event correlation.\\n" +
-                      i + "testRunID = AirPlayDiagnostics.shared.beginTestRun(mode: mode.logValue)\\n" +
+                      i + "webView?.navigationDelegate = nil\n" +
+                      i + "webView?.stopLoading()\n" +
+                      i + "webView?.removeFromSuperview()\n\n" +
+                      i + "// Isolate this diagnostic run for native + WebKit event correlation.\n" +
+                      i + "testRunID = AirPlayDiagnostics.shared.beginTestRun(mode: mode.logValue)\n" +
                       i + "let contentController = WKUserContentController()"
                   )
               source, count = setup_pattern.subn(insert_begin, source, count=1)
@@ -356,18 +356,18 @@ jobs:
 
           if "endTestRun(runID: testRunID)" not in source:
               deinit_pattern = re.compile(
-                  r"(?m)^(?P<i>[ \\t]*)deinit \\{\\n"
-                  r"(?P<body>[ \\t]*)webView\\?\\.navigationDelegate = nil\\n"
-                  r"(?P=body)webView\\?\\.stopLoading\\(\\)\\n"
-                  r"(?P=i)\\}"
+                  r"(?m)^(?P<i>[ \t]*)deinit \{\n"
+                  r"(?P<body>[ \t]*)webView\?\.navigationDelegate = nil\n"
+                  r"(?P=body)webView\?\.stopLoading\(\)\n"
+                  r"(?P=i)\}"
               )
               def insert_end(match):
                   i, body = match.group("i"), match.group("body")
                   return (
-                      i + "deinit {\\n" +
-                      body + "webView?.navigationDelegate = nil\\n" +
-                      body + "webView?.stopLoading()\\n" +
-                      body + "if let testRunID { AirPlayDiagnostics.shared.endTestRun(runID: testRunID) }\\n" +
+                      i + "deinit {\n" +
+                      body + "webView?.navigationDelegate = nil\n" +
+                      body + "webView?.stopLoading()\n" +
+                      body + "if let testRunID { AirPlayDiagnostics.shared.endTestRun(runID: testRunID) }\n" +
                       i + "}"
                   )
               source, count = deinit_pattern.subn(insert_end, source, count=1)
