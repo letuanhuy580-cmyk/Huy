@@ -1,0 +1,95 @@
+import AVFoundation
+import XCTest
+@testable import NativeCastCore
+
+@MainActor
+final class NativeCastCoordinatorTests: XCTestCase {
+    private let identity = NativeCastIdentity(
+        session: "COORD-SESSION",
+        testRunID: "COORD-TEST",
+        castSessionID: "COORD-CAST"
+    )
+
+    private func acceptedProbe() -> NativeCastSourceProbe {
+        NativeCastSourceProbe(
+            candidateURL: "https://media.example.test/sample.mp4",
+            mimeType: "video/mp4",
+            providerPermission: .allowed,
+            pagePolicy: .allowed
+        )
+    }
+
+    func testFeatureFlagDefaultsOffAndCoordinatorIsNoOp() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+
+        let result = coordinator.start(probe: acceptedProbe())
+
+        XCTAssertEqual(result, .disabled)
+        XCTAssertNil(coordinator.player)
+        XCTAssertTrue(lines.isEmpty)
+    }
+
+    func testStartCreatesPlayerOnlyAfterAcceptedClassificationAndStopReleasesIt() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+
+        XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
+        XCTAssertNotNil(coordinator.player)
+        XCTAssertTrue(lines.contains { $0.contains("event=native_cast.source_classified") })
+        XCTAssertTrue(lines.contains { $0.contains("event=native_cast.state_changed") })
+        XCTAssertTrue(lines.allSatisfy {
+            $0.contains("schemaVersion=1") &&
+            $0.contains("session=COORD-SESSION") &&
+            $0.contains("testRunID=COORD-TEST") &&
+            $0.contains("castSessionID=COORD-CAST")
+        })
+
+        coordinator.stop()
+        XCTAssertNil(coordinator.player)
+        XCTAssertEqual(coordinator.status, .stopped)
+    }
+
+    func testRepeatedStartDoesNotCreateSecondPlayerOrDuplicateEvents() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+
+        _ = coordinator.start(probe: acceptedProbe(), featureEnabled: true)
+        let firstPlayer = coordinator.player
+        let firstEventCount = lines.count
+        _ = coordinator.start(probe: acceptedProbe(), featureEnabled: true)
+
+        XCTAssertTrue(coordinator.player === firstPlayer)
+        XCTAssertEqual(lines.count, firstEventCount)
+        coordinator.stop()
+    }
+
+    func testRejectedSourceDoesNotCreatePlayerOrStartObservation() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        let rejected = NativeCastSourceProbe(
+            candidateURL: "blob:https://media.example.test/opaque",
+            providerPermission: .allowed,
+            pagePolicy: .allowed
+        )
+
+        let result = coordinator.start(probe: rejected, featureEnabled: true)
+
+        XCTAssertEqual(result, .rejected("blob_url_not_direct_media"))
+        XCTAssertNil(coordinator.player)
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertTrue(lines[0].contains("event=native_cast.source_classified"))
+    }
+
+    func testDisabledFlagDoesNotEmitTelemetryOrTouchPlayer() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+
+        _ = coordinator.start(probe: acceptedProbe(), featureEnabled: false)
+        coordinator.stop()
+
+        XCTAssertNil(coordinator.player)
+        XCTAssertTrue(lines.isEmpty)
+        XCTAssertEqual(coordinator.status, .disabled)
+    }
+}
