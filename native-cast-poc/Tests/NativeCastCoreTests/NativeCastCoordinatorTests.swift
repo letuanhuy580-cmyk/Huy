@@ -130,26 +130,33 @@ final class NativeCastCoordinatorTests: XCTestCase {
         coordinator.stop()
     }
 
-    func testStopIsIdempotentAndPlayerAndItemAreReleased() {
+    func testStopIsIdempotentAndReleasesCoordinatorOwnedPlayerAndItem() {
         var lines: [String] = []
         var coordinator: NativeCastCoordinator? = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        weak var weakCoordinator = coordinator
         XCTAssertEqual(coordinator?.start(probe: acceptedProbe(), featureEnabled: true), .started)
 
-        weak var weakPlayer = coordinator?.player
-        weak var weakItem = coordinator?.player?.currentItem
+        // Keep the AVPlayer alive only to verify that stop detaches its current item.
+        // AVFoundation may retain player/item internals transiently while cancelling
+        // asynchronous asset work, so object destruction itself is not synchronous.
+        let playerBeforeStop = coordinator?.player
+        XCTAssertNotNil(coordinator?.playerItem)
+
         coordinator?.stop()
         let stoppedEventCount = lines.filter {
             $0.contains("event=native_cast.state_changed") && $0.contains("toState=stopped")
         }.count
-        coordinator?.stop()
 
         XCTAssertNil(coordinator?.player)
+        XCTAssertNil(coordinator?.playerItem)
+        XCTAssertNil(playerBeforeStop?.currentItem)
+
+        coordinator?.stop()
         XCTAssertEqual(lines.filter {
             $0.contains("event=native_cast.state_changed") && $0.contains("toState=stopped")
         }.count, stoppedEventCount)
 
         coordinator = nil
-        XCTAssertNil(weakPlayer)
-        XCTAssertNil(weakItem)
+        XCTAssertNil(weakCoordinator, "Coordinator should deallocate after its owned observations are stopped")
     }
 }

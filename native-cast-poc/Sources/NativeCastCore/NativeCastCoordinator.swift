@@ -24,7 +24,7 @@ public final class NativeCastCoordinator {
     private var playbackObserver: NativeExternalPlaybackKVOObserver<AVPlayer>?
     private var playerStatusObservation: NSKeyValueObservation?
     private var itemStatusObservation: NSKeyValueObservation?
-    private var playerItem: AVPlayerItem?
+    private(set) var playerItem: AVPlayerItem?
     private var hasEmittedFailure = false
 
     public init(
