@@ -6,6 +6,7 @@ public enum NativeCastCoordinatorStatus: Equatable {
     case disabled
     case rejected(String)
     case started
+    case failed
     case stopped
 }
 
@@ -21,6 +22,10 @@ public final class NativeCastCoordinator {
     private let emitLine: (String) -> Void
     private let appState: () -> NativeCastAppState
     private var playbackObserver: NativeExternalPlaybackKVOObserver<AVPlayer>?
+    private var playerStatusObservation: NSKeyValueObservation?
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var playerItem: AVPlayerItem?
+    private var hasEmittedFailure = false
 
     public init(
         identity: NativeCastIdentity,
@@ -32,15 +37,18 @@ public final class NativeCastCoordinator {
         self.appState = appState
     }
 
-    /// The disabled default is an explicit no-op: no AVPlayer, KVO or
-    /// AVAudioSession work is performed. Classification happens before the
-    /// AVPlayerItem is created.
+    /// The disabled default is an explicit no-op. Disabling an already active
+    /// session performs the same teardown as stop() before setting .disabled.
+    /// Classification happens before the AVPlayerItem is created.
     @discardableResult
     public func start(
         probe: NativeCastSourceProbe,
         featureEnabled: Bool = false
     ) -> NativeCastCoordinatorStatus {
         guard featureEnabled else {
+            if player != nil {
+                stop()
+            }
             status = .disabled
             return status
         }
@@ -62,9 +70,11 @@ public final class NativeCastCoordinator {
             return status
         }
 
+        hasEmittedFailure = false
         let item = AVPlayerItem(url: url)
         let nativePlayer = AVPlayer(playerItem: item)
         nativePlayer.allowsExternalPlayback = true
+        playerItem = item
         player = nativePlayer
 
         let observer = NativeExternalPlaybackKVOObserver(
@@ -72,11 +82,11 @@ public final class NativeCastCoordinator {
             keyPath: \.isExternalPlaybackActive
         ) { [weak self, weak nativePlayer] active in
             guard let self, let nativePlayer, self.player === nativePlayer else { return }
+            let currentTime = nativePlayer.currentTime().seconds
             let change = NativeCastExternalPlaybackChange(
                 active: active,
                 trigger: "property_change",
-                currentTimeSec: nativePlayer.currentTime().seconds.isFinite
-                    ? nativePlayer.currentTime().seconds : nil,
+                currentTimeSec: currentTime.isFinite ? currentTime : nil,
                 audioRouteOutputs: [],
                 playerStatus: Self.playerStatusName(nativePlayer.status),
                 timeControlStatus: Self.timeControlStatusName(nativePlayer.timeControlStatus),
@@ -87,7 +97,29 @@ public final class NativeCastCoordinator {
         playbackObserver = observer
         observer.start()
 
-        let state = try? NativeCastStateChange(
+        playerStatusObservation = nativePlayer.observe(\.status, options: [.initial, .new]) {
+            [weak self, weak nativePlayer] player, _ in
+            guard player.status == .failed else { return }
+            let error = player.error as NSError?
+            Task { @MainActor [weak self, weak nativePlayer] in
+                guard let self, let nativePlayer, self.player === nativePlayer else { return }
+                self.handleFailure(error: error ?? nativePlayer.currentItem?.error as NSError?
+                    ?? Self.fallbackFailureError())
+            }
+        }
+
+        itemStatusObservation = item.observe(\.status, options: [.initial, .new]) {
+            [weak self, weak nativePlayer, weak item] observedItem, _ in
+            guard observedItem.status == .failed else { return }
+            let error = observedItem.error as NSError?
+            Task { @MainActor [weak self, weak nativePlayer, weak item] in
+                guard let self, let nativePlayer, let item,
+                      self.player === nativePlayer, self.playerItem === item else { return }
+                self.handleFailure(error: error ?? Self.fallbackFailureError())
+            }
+        }
+
+        if let state = try? NativeCastStateChange(
             fromState: .idle,
             toState: .preparing,
             playerStatus: Self.playerStatusName(nativePlayer.status),
@@ -95,29 +127,58 @@ public final class NativeCastCoordinator {
             timeControlStatus: Self.timeControlStatusName(nativePlayer.timeControlStatus),
             appState: appState(),
             reason: "coordinator_started"
-        )
-        if let state {
+        ) {
             emit(.stateChanged(identity, state))
         }
         status = .started
         return status
     }
 
+    /// Internal failure seam is also used by deterministic unit tests. The
+    /// first failure wins for a player/item generation; later KVO notifications
+    /// cannot emit a duplicate failed transition.
+    func handleFailure(error: NSError) {
+        guard !hasEmittedFailure, let currentPlayer = player else { return }
+        hasEmittedFailure = true
+
+        let state = try? NativeCastStateChange(
+            fromState: .preparing,
+            toState: .failed,
+            playerStatus: Self.playerStatusName(currentPlayer.status),
+            itemStatus: Self.itemStatusName(playerItem?.status ?? .unknown),
+            timeControlStatus: Self.timeControlStatusName(currentPlayer.timeControlStatus),
+            currentTimeSec: currentPlayer.currentTime().seconds.isFinite
+                ? currentPlayer.currentTime().seconds : nil,
+            appState: appState(),
+            reason: "native_player_failed",
+            error: NativeCastErrorInfo(domain: error.domain, code: error.code)
+        )
+        if let state {
+            emit(.stateChanged(identity, state))
+        }
+        status = .failed
+    }
+
     public func stop() {
         guard let currentPlayer = player else {
-            if status == .disabled { return }
-            status = .stopped
+            if status != .disabled { status = .stopped }
             return
         }
 
         playbackObserver?.stop()
         playbackObserver = nil
+        playerStatusObservation?.invalidate()
+        playerStatusObservation = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+
         currentPlayer.pause()
         currentPlayer.replaceCurrentItem(with: nil)
+        playerItem = nil
         player = nil
 
         if let state = try? NativeCastStateChange(
-            fromState: .preparing,
+            fromState: status == .failed ? .failed : .preparing,
             toState: .stopped,
             playerStatus: Self.playerStatusName(currentPlayer.status),
             itemStatus: "unknown",
@@ -132,6 +193,14 @@ public final class NativeCastCoordinator {
 
     private func emit(_ event: NativeCastEvent) {
         emitLine(event.serializedLine())
+    }
+
+    private static func fallbackFailureError() -> NSError {
+        NSError(
+            domain: "NativeCastCoordinatorErrorDomain",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "Player or item entered failed state without an exposed error"]
+        )
     }
 
     private static func playerStatusName(_ status: AVPlayer.Status) -> String {

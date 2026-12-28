@@ -92,4 +92,64 @@ final class NativeCastCoordinatorTests: XCTestCase {
         XCTAssertTrue(lines.isEmpty)
         XCTAssertEqual(coordinator.status, .disabled)
     }
+
+    func testDisablingFlagDuringActiveSessionTearsDownAndEmitsStoppedBeforeDisabled() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
+        XCTAssertNotNil(coordinator.player)
+
+        let result = coordinator.start(probe: acceptedProbe(), featureEnabled: false)
+
+        XCTAssertEqual(result, .disabled)
+        XCTAssertNil(coordinator.player)
+        XCTAssertTrue(lines.contains {
+            $0.contains("event=native_cast.state_changed") &&
+            $0.contains("toState=stopped") &&
+            $0.contains("reason=coordinator_stopped")
+        })
+        XCTAssertEqual(coordinator.status, .disabled)
+    }
+
+    func testFailureTelemetryIncludesErrorDomainAndCodeAndIsDeduplicated() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
+
+        let error = NSError(domain: "TestMediaDomain", code: 410)
+        coordinator.handleFailure(error: error)
+        coordinator.handleFailure(error: NSError(domain: "SecondError", code: 500))
+
+        let failures = lines.filter {
+            $0.contains("event=native_cast.state_changed") && $0.contains("toState=failed")
+        }
+        XCTAssertEqual(failures.count, 1)
+        XCTAssertTrue(failures[0].contains("errorDomain=TestMediaDomain"))
+        XCTAssertTrue(failures[0].contains("errorCode=410"))
+        XCTAssertEqual(coordinator.status, .failed)
+        coordinator.stop()
+    }
+
+    func testStopIsIdempotentAndPlayerAndItemAreReleased() {
+        var lines: [String] = []
+        var coordinator: NativeCastCoordinator? = NativeCastCoordinator(identity: identity) { lines.append($0) }
+        XCTAssertEqual(coordinator?.start(probe: acceptedProbe(), featureEnabled: true), .started)
+
+        weak var weakPlayer = coordinator?.player
+        weak var weakItem = coordinator?.player?.currentItem
+        coordinator?.stop()
+        let stoppedEventCount = lines.filter {
+            $0.contains("event=native_cast.state_changed") && $0.contains("toState=stopped")
+        }.count
+        coordinator?.stop()
+
+        XCTAssertNil(coordinator?.player)
+        XCTAssertEqual(lines.filter {
+            $0.contains("event=native_cast.state_changed") && $0.contains("toState=stopped")
+        }.count, stoppedEventCount)
+
+        coordinator = nil
+        XCTAssertNil(weakPlayer)
+        XCTAssertNil(weakItem)
+    }
 }
