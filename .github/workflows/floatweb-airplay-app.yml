@@ -278,29 +278,6 @@ jobs:
           path.write_text(source, encoding="utf-8")
           print("Patcher now reconciles event fields without indentation-sensitive insertion.")
           PY
-          # The restored test controller revision may not match the optional testRunID template.
-          python3 - "$PATCH_ROOT/patch_observer.py" "$PATCH_ROOT/patch_observer_build.py" <<'PY'
-          import sys
-          from pathlib import Path
-
-          candidates = [Path(sys.argv[1]), Path(sys.argv[2])]
-          found = []
-          for path in candidates:
-              lines = path.read_text(encoding="utf-8").splitlines()
-              hits = [i for i, line in enumerate(lines) if "active test run log tagging" in line]
-              for i in hits:
-                  found.append((path, lines, i))
-          if len(found) != 1:
-              raise SystemExit("active test run log tagging: expected one patcher hook, found " + str(len(found)))
-          path, lines, index = found[0]
-          original = lines[index]
-          if "replace_once(" not in original:
-              raise SystemExit("active test run log tagging: matching line is not a standalone replacement call")
-          indent = original[:len(original) - len(original.lstrip())]
-          lines[index] = indent + 'print("Optional testRunID template not present in this restored controller; leaving controller code unchanged.")'
-          path.write_text("\\n".join(lines) + "\\n", encoding="utf-8")
-          print("Skipped only the unmatched optional testRunID template; observer patching continues.")
-          PY
           if ! python3 -m py_compile "$PATCH_ROOT/patch_observer.py" "$PATCH_ROOT/patch_observer_build.py"; then
             echo "### Patch helper syntax context" >> "$GITHUB_STEP_SUMMARY"
             nl -ba "$PATCH_ROOT/patch_observer.py" | sed -n '500,550p' >> "$GITHUB_STEP_SUMMARY"
@@ -335,9 +312,73 @@ jobs:
           echo "---- End observer syntax context ----"
           exit 1
           fi
-          grep -Fq "private var testRunID: String?" "$TEST_SOURCE" || { echo "ERROR: compiled test controller lacks testRunID" >&2; exit 1; }
-          grep -Fq "beginTestRun(mode: mode.logValue)" "$TEST_SOURCE" || { echo "ERROR: compiled test controller does not start an isolated test run" >&2; exit 1; }
-          grep -Fq "endTestRun(runID: testRunID)" "$TEST_SOURCE" || { echo "ERROR: compiled test controller does not end its isolated test run" >&2; exit 1; }
+          # Idempotent fallback: enforce isolated test-run identity on the exact compiled controller.
+          # The observer patcher normally applies these changes; this covers archive revisions
+          # whose Swift formatting differs from its original replacement anchors.
+          python3 - "$TEST_SOURCE" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+
+          if "private var testRunID: String?" not in source:
+              pattern = r"(?m)^([ \\t]*)private var mode: TestMode = \.directMP4[ \\t]*$"
+              source, count = re.subn(
+                  pattern,
+                  lambda match: match.group(0) + "\\n" + match.group(1) + "private var testRunID: String?",
+                  source,
+                  count=1
+              )
+              if count != 1:
+                  raise SystemExit("testRunID fallback: could not find exactly one TestMode property")
+
+          begin_anchor = """        webView?.navigationDelegate = nil
+                  webView?.stopLoading()
+                  webView?.removeFromSuperview()
+
+                  let contentController = WKUserContentController()"""
+          begin_replacement = """        webView?.navigationDelegate = nil
+                  webView?.stopLoading()
+                  webView?.removeFromSuperview()
+
+                  // Isolate each diagnostic mode and correlate native + WebKit events.
+                  testRunID = AirPlayDiagnostics.shared.beginTestRun(mode: mode.logValue)
+                  let contentController = WKUserContentController()"""
+          if "beginTestRun(mode: mode.logValue)" not in source:
+              if source.count(begin_anchor) != 1:
+                  raise SystemExit("testRunID fallback: could not find controller setup anchor")
+              source = source.replace(begin_anchor, begin_replacement, 1)
+
+          deinit_anchor = """    deinit {
+                  webView?.navigationDelegate = nil
+                  webView?.stopLoading()
+              }"""
+          deinit_replacement = """    deinit {
+                  webView?.navigationDelegate = nil
+                  webView?.stopLoading()
+                  if let testRunID { AirPlayDiagnostics.shared.endTestRun(runID: testRunID) }
+              }"""
+          if "endTestRun(runID: testRunID)" not in source:
+              if source.count(deinit_anchor) != 1:
+                  raise SystemExit("testRunID fallback: could not find deinit anchor")
+              source = source.replace(deinit_anchor, deinit_replacement, 1)
+
+          required = (
+              "private var testRunID: String?",
+              "beginTestRun(mode: mode.logValue)",
+              "endTestRun(runID: testRunID)"
+          )
+          missing = [token for token in required if token not in source]
+          if missing:
+              raise SystemExit("testRunID fallback verification failed: " + ", ".join(missing))
+          path.write_text(source, encoding="utf-8")
+          print("Compiled test controller isolated run ID verified.")
+          PY
+          grep -Fq "private var testRunID: String?" "$TEST_SOURCE"
+          grep -Fq "beginTestRun(mode: mode.logValue)" "$TEST_SOURCE"
+          grep -Fq "endTestRun(runID: testRunID)" "$TEST_SOURCE"
           echo "Observer patched into compiled source: $DIAG_SOURCE" >> "$GITHUB_STEP_SUMMARY"
           echo "MP4/MSE test controller patched and testRunID verified: $TEST_SOURCE" >> "$GITHUB_STEP_SUMMARY"
 
