@@ -24,7 +24,14 @@ The four events are:
 - Player state and app lifecycle are separate. Moving the app to the background does not itself claim the player paused.
 - Both transitions of `isExternalPlaybackActive` must be recorded. Audio route is supporting context only.
 - Direct MP4/HLS sources are accepted only over HTTPS, with explicit provider permission and a page policy that permits external playback or is not applicable.
-- `blob:`, ManagedMediaSource/MSE, unknown permission, and explicit page denial fail closed. Rejection must occur before a caller creates AVPlayer.
+- `blob:`, ManagedMediaSource/MSE, unknown permission, explicit page denial, and hostless URLs fail closed. Rejection must occur before a caller creates AVPlayer.
+
+## Stage 1.1 hardening checks
+
+- Hostless HTTPS media candidates classify as `unsupported_or_unknown` and are rejected.
+- Telemetry tests exercise spaces, equals signs, LF, CR, and non-ASCII characters in free-form values.
+- Multiple audio route outputs remain a single comma-delimited, percent-escaped `audioRouteOutputs` value.
+- External playback observation is not inferred from the audio route.
 
 ## Verify
 
