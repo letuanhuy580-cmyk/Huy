@@ -37,6 +37,15 @@ public final class NativeCastCoordinator {
         self.appState = appState
     }
 
+    /// Classifies a source independently of the active playback session.
+    /// This is intentionally safe to call while A/B is playing: it emits only
+    /// source_classified telemetry and never changes status, player, or item.
+    @discardableResult
+    public func evaluateSource(_ probe: NativeCastSourceProbe) -> NativeCastSourceClassification {
+        let classification = evaluateSource(probe)
+        return classification
+    }
+
     /// The disabled default is an explicit no-op. Disabling an already active
     /// session performs the same teardown as stop() before setting .disabled.
     /// Classification happens before the AVPlayerItem is created.

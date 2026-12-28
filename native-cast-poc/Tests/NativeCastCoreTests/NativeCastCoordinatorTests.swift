@@ -81,6 +81,45 @@ final class NativeCastCoordinatorTests: XCTestCase {
         XCTAssertTrue(lines[0].contains("event=native_cast.source_classified"))
     }
 
+    func testEvaluateRejectedBlobWhilePlayerIsActivePreservesSessionAndEmitsOnlyClassification() {
+        var lines: [String] = []
+        let coordinator = NativeCastCoordinator(
+            identity: identity,
+            emitLine: { lines.append($0) },
+            appState: { .active }
+        )
+        XCTAssertEqual(coordinator.start(probe: acceptedProbe(), featureEnabled: true), .started)
+
+        let originalPlayer = coordinator.player
+        let originalItem = coordinator.playerItem
+        let originalCurrentItem = originalPlayer?.currentItem
+        XCTAssertNotNil(originalPlayer)
+        XCTAssertNotNil(originalItem)
+        XCTAssertTrue(originalCurrentItem === originalItem)
+
+        let eventCountBeforeD = lines.count
+        let dProbe = NativeCastSourceProbe(
+            candidateURL: "blob:https://media.example.test/opaque",
+            providerPermission: .allowed,
+            pagePolicy: .allowed
+        )
+        let classification = coordinator.evaluateSource(dProbe)
+
+        XCTAssertFalse(classification.accepted, "Gate D must be rejected before any new player is created")
+        XCTAssertEqual(classification.classificationReason, "blob_url_not_direct_media")
+        XCTAssertTrue(coordinator.player === originalPlayer, "The active A/B player must remain identical")
+        XCTAssertTrue(coordinator.playerItem === originalItem, "The active item must remain identical")
+        XCTAssertTrue(originalPlayer?.currentItem === originalCurrentItem, "The active item must remain attached")
+
+        let dEvents = Array(lines.dropFirst(eventCountBeforeD))
+        XCTAssertEqual(dEvents.count, 1, "D evaluation emits only one classification event")
+        XCTAssertTrue(dEvents[0].contains("event=native_cast.source_classified"))
+        XCTAssertFalse(dEvents.contains { $0.contains("toState=preparing") })
+        XCTAssertFalse(dEvents.contains { $0.contains("event=native_cast.external_playback_active") })
+
+        coordinator.stop()
+    }
+
     func testDisabledFlagDoesNotEmitTelemetryOrTouchPlayer() {
         var lines: [String] = []
         let coordinator = NativeCastCoordinator(identity: identity, emitLine: { lines.append($0) }, appState: { .active })
