@@ -269,25 +269,48 @@ enum VideoAirPlayScript {
     const label = button.querySelector("span");
     if (label) label.textContent = "AirPlay";
 
-    // MediaSource players set disableRemotePlayback to start on iPhone. Respect the page's
-    // policy without opening a native player before the underlying video has a decoded frame.
-    if (scriptFed || !remotePolicy.allowed) {
-      requestNativeCast(video, source);
-      return;
+    // Prefer WebKit's own playback-target picker for both direct URLs and MSE/Blob media.
+    // This runs synchronously inside the real tap, so the transient user activation is preserved.
+    // If the site only set the modern disableRemotePlayback flag, the explicit FloatWeb button
+    // is the user's opt-in to allow remote playback for this video.
+    if (typeof video.webkitShowPlaybackTargetPicker === "function") {
+      let policyOverride = false;
+      if (!remotePolicy.allowed) {
+        try { video.removeAttribute("disableRemotePlayback"); } catch (_) {}
+        try { video.disableRemotePlayback = false; } catch (_) {}
+        try {
+          if (typeof video.webkitWirelessVideoPlaybackDisabled === "boolean") {
+            video.webkitWirelessVideoPlaybackDisabled = false;
+          }
+        } catch (_) {}
+        policyOverride = !video.hasAttribute("disableRemotePlayback") &&
+          video.disableRemotePlayback !== true &&
+          video.webkitWirelessVideoPlaybackDisabled !== true;
+      }
+
+      try {
+        video.webkitShowPlaybackTargetPicker();
+        report("page.video_airplay.picker_invoked", video, {
+          trustedGesture: trusted,
+          userActivation: activation,
+          scriptFed: scriptFed,
+          pagePolicyOverride: policyOverride
+        });
+        if (label) label.textContent = "Đang mở";
+        return;
+      } catch (error) {
+        report("page.video_airplay.picker_error", video, {
+          errorName: error && error.name ? error.name : "unknown",
+          trustedGesture: trusted,
+          userActivation: activation,
+          scriptFed: scriptFed,
+          pagePolicyOverride: policyOverride
+        });
+      }
     }
 
-    try {
-      // Keep this call synchronous inside the real page-button tap.
-      video.webkitShowPlaybackTargetPicker();
-      report("page.video_airplay.picker_invoked", video, {
-        trustedGesture: trusted, userActivation: activation
-      });
-    } catch (error) {
-      report("page.video_airplay.picker_error", video, {
-        errorName: error && error.name ? error.name : "unknown",
-        trustedGesture: trusted, userActivation: activation
-      });
-    }
+    // Only fall back to the native AVPlayer relay if WebKit cannot open its picker.
+    requestNativeCast(video, source);
   }, true);
 
   window.addEventListener("message", event => {

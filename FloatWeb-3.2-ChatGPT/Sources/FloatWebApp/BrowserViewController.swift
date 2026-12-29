@@ -851,11 +851,11 @@ final class BrowserViewController: UIViewController {
             fields["mediaID"] = mediaID ?? "unknown"
             AirPlayDiagnostics.shared.record(event: "cast.no_stream", fields: fields)
             if (Int(fields["dash"] ?? "0") ?? 0) > 0 {
-                showNotice("Video đang dùng DASH; FloatWeb chưa có nguồn HLS/MP4 tương thích để truyền.", seconds: 5)
+                showCastUnavailable("Video đang dùng DASH; FloatWeb chưa có nguồn HLS/MP4 tương thích để truyền.")
             } else if sourceKind == "blob" || sourceKind == "managed_media_source" {
-                showNotice("Video đang phát qua MediaSource/Blob nhưng FloatWeb chưa thu được link truyền HLS/MP4.", seconds: 5)
+                showCastUnavailable("Video đang phát qua MediaSource/Blob. FloatWeb đã thử bộ chọn AirPlay của WebKit; hiện chưa có luồng HLS/MP4 dự phòng tương thích.")
             } else {
-                showNotice("Chưa tìm được nguồn HLS/MP4 của video này để truyền.", seconds: 4)
+                showCastUnavailable("Chưa tìm được nguồn HLS/MP4 của video này để truyền.")
             }
             return
         }
@@ -1045,6 +1045,25 @@ final class BrowserViewController: UIViewController {
         if type == .began {
             showNotice("Âm thanh đang được hệ thống hoặc ứng dụng khác ưu tiên")
         }
+    }
+
+    private func showCastUnavailable(_ message: String) {
+        AirPlayDiagnostics.shared.record(event: "cast.no_stream_notice", fields: ["reason": message])
+        guard isViewLoaded, view.window != nil else {
+            showNotice(message, seconds: 6)
+            return
+        }
+        guard presentedViewController == nil else {
+            showNotice(message, seconds: 6)
+            return
+        }
+        let alert = UIAlertController(
+            title: "Chưa thể bắt đầu truyền",
+            message: message,
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Đóng", style: .default))
+        present(alert, animated: true)
     }
 
     private func showNotice(_ message: String, seconds: TimeInterval = 2.0) {

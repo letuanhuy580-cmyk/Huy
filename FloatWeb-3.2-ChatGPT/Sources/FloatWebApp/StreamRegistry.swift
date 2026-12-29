@@ -190,11 +190,17 @@ final class StreamRegistry {
         let all = (streams[ObjectIdentifier(webView)] ?? []).filter {
             Self.sameFrame($0.pageURL, pageURL)
         }
+        let usableHLS = all.filter {
+            !$0.isDirectMedia && !$0.isDASHManifest && $0.text != nil && $0.isUsablePlaylist
+        }
+        let detectedHLS = all.filter { !$0.isDirectMedia && !$0.isDASHManifest }
+        let direct = all.filter { $0.isDirectMedia }
         return [
             "page": pageURL?.host ?? "unknown",
-            "candidates": String(all.filter { !$0.isDASHManifest }.count),
-            "hls": String(all.filter { !$0.isDirectMedia && !$0.isDASHManifest }.count),
-            "direct": String(all.filter { $0.isDirectMedia }.count),
+            "candidates": String(usableHLS.count + direct.count),
+            "hls": String(usableHLS.count),
+            "hlsDetected": String(detectedHLS.count),
+            "direct": String(direct.count),
             "dash": String(all.filter { $0.isDASHManifest }.count)
         ]
     }
