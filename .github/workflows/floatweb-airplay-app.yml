@@ -338,7 +338,7 @@ jobs:
                       return source[:method_start] + method + source[method_end + len(closing):]
                   raise SystemExit(f"{label}: expected exactly one anchor, found {count}")
               return source.replace(old, new, 1)
-'''
+          '''
           source = source[:start] + replacement + source[end:]
           path.write_text(source, encoding="utf-8")
           print("Native test-run tagging now preserves the source record() clock fields.")
