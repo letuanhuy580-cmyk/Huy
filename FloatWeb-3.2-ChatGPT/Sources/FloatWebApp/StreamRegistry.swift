@@ -216,10 +216,10 @@ final class StreamRegistry {
         }
 
         let eligible = all.filter { !$0.isDASHManifest }
-        // An address-only HLS candidate may still work when fetched natively. A captured
-        // manifest, however, must contain a variant, EXTINF segment, or LL-HLS PART URI.
+        // A Blob/MSE video has no trustworthy direct URL. Only use an HLS manifest whose
+        // content was actually captured and validated; a bare .m3u8 resource can be an ad.
         let playlists = eligible.filter {
-            !$0.isDirectMedia && ($0.text == nil || $0.isUsablePlaylist)
+            !$0.isDirectMedia && $0.text != nil && $0.isUsablePlaylist
         }
         let masters = playlists.filter { $0.isMaster }
         let mediaPlaylists = playlists.filter { !$0.isMaster && $0.duration > 0 }
@@ -252,13 +252,8 @@ final class StreamRegistry {
 
         // A captured live HLS playlist may have no EXTINF duration. This is safer than choosing
         // an unrelated MP4 advertisement from the same web view.
-        if let capturedPlaylist = playlists.first(where: { $0.text != nil && $0.isUsablePlaylist }) {
+        if let capturedPlaylist = playlists.first {
             return capturedPlaylist
-        }
-        if let hlsAddress = playlists.first(where: {
-            URL(string: $0.address)?.pathExtension.lowercased() == "m3u8"
-        }) {
-            return hlsAddress
         }
         return nil
     }
