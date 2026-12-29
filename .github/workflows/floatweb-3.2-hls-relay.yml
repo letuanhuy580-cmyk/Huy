@@ -1,4 +1,4 @@
-name: FloatWeb 3.2 HLS Relay (Experimental)
+name: FloatWeb 3.2 ChatGPT Build
 
 'on':
   push:
@@ -6,13 +6,15 @@ name: FloatWeb 3.2 HLS Relay (Experimental)
       - 'experiment/floatweb-3.2-hls-relay'
     paths:
       - 'FloatWeb-tv-fix-patched.zip'
+      - 'FloatWeb-3.2-ChatGPT/**'
+      - '.github/workflows/floatweb-3.2-hls-relay.yml'
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: floatweb-32-hls-relay-${{ github.ref }}
+  group: floatweb-32-chatgpt-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,22 +24,52 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          persist-credentials: true
 
-      - name: Restore FloatWeb 3.2 source
+      - name: Restore editable FloatWeb 3.2 ChatGPT source
+        id: restore
         shell: bash
         run: |
           set -euo pipefail
-          ARCHIVE="$GITHUB_WORKSPACE/FloatWeb-tv-fix-patched.zip"
-          APP_ROOT="$RUNNER_TEMP/FloatWeb32"
-          test -s "$ARCHIVE"
-          mkdir -p "$APP_ROOT"
-          unzip -oq "$ARCHIVE" -d "$APP_ROOT"
-          test -s "$APP_ROOT/project.yml"
-          test -s "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift"
-          test -s "$APP_ROOT/Sources/FloatWebApp/HLSProxyServer.swift"
-          test -s "$APP_ROOT/Sources/FloatWebApp/CastViewController.swift"
-          echo "Restored FloatWeb 3.2 source into $APP_ROOT"
-          echo "Swift source files: $(find "$APP_ROOT/Sources/FloatWebApp" -type f -name '*.swift' | wc -l | tr -d ' ')"
+          SOURCE_DIR="$GITHUB_WORKSPACE/FloatWeb-3.2-ChatGPT"
+          RESTORE_ROOT="$RUNNER_TEMP/FloatWeb32"
+          IMPORT_ARCHIVE=false
+          if [[ ! -s "$SOURCE_DIR/project.yml" ]]; then
+            IMPORT_ARCHIVE=true
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]] && git diff --name-only "$GITHUB_EVENT_BEFORE" "$GITHUB_SHA" -- FloatWeb-tv-fix-patched.zip | grep -q .; then
+            IMPORT_ARCHIVE=true
+          fi
+          if [[ "$IMPORT_ARCHIVE" == "true" ]]; then
+            ARCHIVE="$GITHUB_WORKSPACE/FloatWeb-tv-fix-patched.zip"
+            test -s "$ARCHIVE"
+            rm -rf "$RESTORE_ROOT"
+            mkdir -p "$RESTORE_ROOT"
+            unzip -oq "$ARCHIVE" -d "$RESTORE_ROOT"
+            test -s "$RESTORE_ROOT/project.yml"
+            test -s "$RESTORE_ROOT/Sources/FloatWebApp/BrowserViewController.swift"
+            test -s "$RESTORE_ROOT/Sources/FloatWebApp/HLSProxyServer.swift"
+            test -s "$RESTORE_ROOT/Sources/FloatWebApp/CastViewController.swift"
+            rm -rf "$SOURCE_DIR"
+            mkdir -p "$SOURCE_DIR"
+            cp -R "$RESTORE_ROOT/." "$SOURCE_DIR/"
+            echo "Imported source archive into $SOURCE_DIR"
+          else
+            test -s "$SOURCE_DIR/project.yml"
+            echo "Using committed editable source at $SOURCE_DIR"
+          fi
+          test -s "$SOURCE_DIR/Sources/FloatWebApp/BrowserViewController.swift"
+          test -s "$SOURCE_DIR/Sources/FloatWebApp/HLSProxyServer.swift"
+          test -s "$SOURCE_DIR/Sources/FloatWebApp/CastViewController.swift"
+          echo "Swift source files: $(find "$SOURCE_DIR/Sources/FloatWebApp" -type f -name '*.swift' | wc -l | tr -d ' ')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add FloatWeb-3.2-ChatGPT
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(floatweb): extract 3.2 ChatGPT source"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
+          echo "app_root=$SOURCE_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Install XcodeGen
         shell: bash
@@ -56,39 +88,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          APP_ROOT="$RUNNER_TEMP/FloatWeb32"
+          APP_ROOT="${{ steps.restore.outputs.app_root }}"
           cd "$APP_ROOT"
           xcodebuild -version
           xcodegen generate --spec project.yml
-          xcodebuild \
-            -project FloatWeb.xcodeproj \
-            -scheme FloatWeb \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
-            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          xcodebuild -project FloatWeb.xcodeproj -scheme FloatWeb -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Show compile errors
         if: failure()
         shell: bash
         run: |
           {
-            echo "### Lỗi biên dịch FloatWeb 3.2"
-            echo '```'
+            echo "### FloatWeb 3.2 ChatGPT compile errors"
+            echo '---'
             grep -E "error:|BUILD FAILED" build.log | sort -u | head -n 80 || true
-            echo '```'
+            echo '---'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep build log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: FloatWeb-3.2-build-log
+          name: FloatWeb-3.2-ChatGPT-build-log
           path: build.log
           if-no-files-found: ignore
           retention-days: 14
@@ -102,13 +123,13 @@ jobs:
           plutil -lint "$APP/Info.plist"
           mkdir -p "$RUNNER_TEMP/package/Payload"
           ditto "$APP" "$RUNNER_TEMP/package/Payload/FloatWeb.app"
-          (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/FloatWeb-3.2-unsigned.ipa" Payload)
-          test -s "$GITHUB_WORKSPACE/FloatWeb-3.2-unsigned.ipa"
+          (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/FloatWeb-3.2-ChatGPT-unsigned.ipa" Payload)
+          test -s "$GITHUB_WORKSPACE/FloatWeb-3.2-ChatGPT-unsigned.ipa"
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: FloatWeb-3.2-iOS-unsigned-IPA
-          path: FloatWeb-3.2-unsigned.ipa
+          name: FloatWeb-3.2-ChatGPT-iOS-unsigned-IPA
+          path: FloatWeb-3.2-ChatGPT-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
