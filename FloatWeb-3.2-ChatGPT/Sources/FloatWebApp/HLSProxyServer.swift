@@ -32,6 +32,7 @@ final class HLSProxyServer {
     private var lastNumber = 0
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var hostsWithoutPageHeaders = Set<String>()
+    private var refusedPlaylistURLs = Set<String>()
     private var didLogSegment = false
 
     init(context: StreamRequestContext, capturedPlaylists: [String: String]) {
@@ -274,6 +275,14 @@ final class HLSProxyServer {
             }
             return
         }
+        if refusedPlaylistURLs.contains(url.absoluteString), let text = resource.text {
+            note("cast.proxy_playlist_cached_fallback", [
+                "host": url.host ?? "unknown",
+                "reason": "upstream_401_403"
+            ])
+            sendPlaylist(text, base: resource.base, on: connection, headOnly: headOnly)
+            return
+        }
         fetch(url, range: nil) { [weak self] data, response, error in
             guard let self else { return }
             let status = response?.statusCode ?? 0
@@ -282,11 +291,15 @@ final class HLSProxyServer {
                                   on: connection, headOnly: headOnly)
                 return
             }
+            if status == 401 || status == 403 {
+                self.refusedPlaylistURLs.insert(url.absoluteString)
+            }
             self.note("cast.proxy_playlist_refused", [
                 "host": url.host ?? "unknown",
                 "status": String(status),
                 "error": error?.localizedDescription ?? "none",
-                "usedCapturedCopy": String(resource.text != nil)
+                "usedCapturedCopy": String(resource.text != nil),
+                "futureFetchSuppressed": String(status == 401 || status == 403)
             ])
             if let text = resource.text {
                 self.sendPlaylist(text, base: resource.base, on: connection, headOnly: headOnly)
