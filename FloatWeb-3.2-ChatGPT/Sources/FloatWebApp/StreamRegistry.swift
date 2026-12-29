@@ -205,6 +205,7 @@ final class StreamRegistry {
         -> (isMaster: Bool, variants: [String], duration: Double, isLive: Bool, hasFairPlay: Bool) {
         var variants: [String] = []
         var duration = 0.0
+        var partialSegmentDuration = 0.0
         var isMaster = false
         var expectsVariant = false
         var ended = false
@@ -219,6 +220,11 @@ final class StreamRegistry {
                 if line.hasPrefix("#EXTINF:") {
                     duration += Double(line.dropFirst(8).prefix(while: { $0 != "," })) ?? 0
                 }
+                if line.hasPrefix("#EXT-X-PART:"),
+                   let durationRange = line.range(of: "DURATION=") {
+                    let value = line[durationRange.upperBound...].prefix(while: { $0 != "," })
+                    partialSegmentDuration += Double(value) ?? 0
+                }
                 if line.hasPrefix("#EXT-X-ENDLIST") { ended = true }
                 if line.contains("skd://") { hasFairPlay = true }
             } else if expectsVariant && !line.isEmpty {
@@ -226,7 +232,10 @@ final class StreamRegistry {
                 if let url = resolve(line, against: base) { variants.append(url.absoluteString) }
             }
         }
-        return (isMaster, variants, duration, !isMaster && !ended, hasFairPlay)
+        // Low-latency HLS may publish EXT-X-PART entries without EXTINF segments.
+        // Use their duration only when no complete-segment duration was present to avoid double counting.
+        let measuredDuration = duration > 0 ? duration : partialSegmentDuration
+        return (isMaster, variants, measuredDuration, !isMaster && !ended, hasFairPlay)
     }
 
     static func resolve(_ value: String, against base: URL) -> URL? {
