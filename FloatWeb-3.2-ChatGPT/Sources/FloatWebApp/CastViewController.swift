@@ -46,7 +46,9 @@ final class CastViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        // Keep the browser video visible underneath while the native AirPlay player loads.
+        view.backgroundColor = .clear
+        view.isOpaque = false
         configureInterface()
         activateCastAudioSession()
 
@@ -117,6 +119,9 @@ final class CastViewController: UIViewController {
 
         addChild(playerController)
         let playerView: UIView = playerController.view
+        playerView.backgroundColor = .clear
+        playerView.isOpaque = false
+        playerView.isHidden = true
         let subviews: [UIView] = [header, playerView, hintLabel]
         for subview in subviews {
             subview.translatesAutoresizingMaskIntoConstraints = false
@@ -181,6 +186,8 @@ final class CastViewController: UIViewController {
         didSeek = false
         itemObservation = nil
         player.replaceCurrentItem(with: nil)
+        // Do not cover the still-playing WKWebView with an empty AVPlayer surface.
+        playerController.view.isHidden = true
         guard methods.indices.contains(methodIndex) else {
             hintLabel.text = stream.url == nil && HLSProxyServer.localAddress() == nil
                 ? "Cần kết nối Wi-Fi chung với TV để truyền video này."
@@ -243,6 +250,7 @@ final class CastViewController: UIViewController {
         guard current == attempt, methods.indices.contains(methodIndex) else { return }
         switch item.status {
         case .readyToPlay:
+            playerController.view.isHidden = false
             AirPlayDiagnostics.shared.record(event: "cast.ready", fields: ["method": methods[methodIndex].rawValue])
             if !didSeek && !item.duration.isIndefinite && resumeAt > 3 {
                 didSeek = true
@@ -250,6 +258,7 @@ final class CastViewController: UIViewController {
             }
             refreshExternalPlaybackState(reason: "item_ready")
         case .failed:
+            playerController.view.isHidden = true
             tryNextMethod(reason: describe(item.error))
         default:
             break

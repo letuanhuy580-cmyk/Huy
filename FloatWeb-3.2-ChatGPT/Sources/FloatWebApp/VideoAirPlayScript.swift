@@ -240,19 +240,28 @@ enum VideoAirPlayScript {
       return;
     }
 
-    // MediaSource players must set disableRemotePlayback to start at all on iPhone, so for them
-    // the flag is expected. Lifting it only tears the player down; hand the stream to the app.
-    if (scriptFed || !remotePolicy.allowed) {
-      requestNativeCast(video, source);
-      return;
-    }
-
-    if (video.readyState < 1 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    // A player may create its video element and set disableRemotePlayback before it has
+    // loaded a frame. Do not open the native cast screen until the source is actually drawable.
+    // This applies to both ordinary URLs and MediaSource/Blob-backed players.
+    if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
       report("page.video_airplay.media_not_ready", video, {
-        trustedGesture: trusted, userActivation: activation
+        trustedGesture: trusted,
+        userActivation: activation,
+        requiredReadyState: 2,
+        currentSrcKind: video.currentSrc ? new URL(video.currentSrc, location.href).protocol : "empty"
       });
       const label = button.querySelector("span");
       if (label) label.textContent = "Đang tải";
+      return;
+    }
+
+    const label = button.querySelector("span");
+    if (label) label.textContent = "AirPlay";
+
+    // MediaSource players set disableRemotePlayback to start on iPhone. Respect the page's
+    // policy without opening a native player before the underlying video has a decoded frame.
+    if (scriptFed || !remotePolicy.allowed) {
+      requestNativeCast(video, source);
       return;
     }
 
