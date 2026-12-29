@@ -562,9 +562,9 @@ final class BrowserViewController: UIViewController {
 
         var videoItems: [UIMenuElement] = [
             UIAction(title: "Truyền video lên TV", image: UIImage(systemName: "tv"), attributes: needsPage) { [weak self] _ in
-                self?.castFromMenu()
-            },
-            UIAction(title: "Hiện nút AirPlay trên video", image: UIImage(systemName: "airplayvideo")) { [weak self] _ in
+                // The active player is often inside a cross-origin iframe. Ask that frame
+                // to highlight its own AirPlay control; the actual picker must be opened
+                // by the user's next direct tap inside that frame to preserve user activation.
                 self?.requestVideoAirPlay()
             }
         ]
@@ -789,49 +789,6 @@ final class BrowserViewController: UIViewController {
             sourceKind: body["sourceKind"] as? String,
             mediaID: body["mediaID"] as? String
         )
-    }
-
-    /// For players that cover the on-video button. It only reads the main document; a player
-    /// inside a frame is still found through what the sniffer reported.
-    private func castFromMenu() {
-        guard let webView = activeTab?.webView else { return }
-        let script = #"""
-        (() => {
-          const videos = Array.from(document.querySelectorAll("video"));
-          videos.sort((a, b) => (Number(!b.paused) - Number(!a.paused)) ||
-            (b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight));
-          const video = videos[0];
-          const source = video ? (video.currentSrc || video.src || "") : "";
-          const denies = name => (video.getAttribute(name) || "").toLowerCase() === "deny";
-          return {
-            denied: !!video && (video.hasAttribute("x-webkit-wirelessvideoplaybackdisabled") ||
-              denies("x-webkit-airplay") || denies("airplay")),
-            url: /^https?:/i.test(source) ? source : "",
-            duration: video && Number.isFinite(video.duration) ? video.duration : 0,
-            currentTime: video && Number.isFinite(video.currentTime) ? video.currentTime : 0,
-            ua: navigator.userAgent
-          };
-        })();
-        """#
-        webView.evaluateJavaScript(script) { [weak self, weak webView] result, _ in
-            DispatchQueue.main.async {
-                guard let self, let webView else { return }
-                let info = result as? [String: Any]
-                // Same rule as the on-video button: an outright "no AirPlay" from the page stands.
-                guard info?["denied"] as? Bool != true else {
-                    self.showNotice("Trang này không cho phát AirPlay.", seconds: 4)
-                    return
-                }
-                self.startCast(
-                    from: webView,
-                    duration: info?["duration"] as? Double ?? 0,
-                    position: info?["currentTime"] as? Double ?? 0,
-                    directURL: info?["url"] as? String,
-                    pageURL: webView.url,
-                    userAgent: info?["ua"] as? String
-                )
-            }
-        }
     }
 
     private func startCast(from webView: WKWebView, duration: Double, position: Double,
