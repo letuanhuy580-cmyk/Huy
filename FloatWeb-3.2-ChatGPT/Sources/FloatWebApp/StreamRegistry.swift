@@ -100,6 +100,19 @@ final class StreamRegistry {
     private let limit = 120
 
     func add(_ body: [String: Any], type: String, from webView: WKWebView, frameURL: URL? = nil) {
+        if type == "mse" {
+            let page = (body["page"] as? String).flatMap { URL(string: $0) } ?? frameURL
+            var fields = [
+                "page": page?.host ?? "unknown",
+                "kind": body["kind"] as? String ?? "unknown",
+                "mime": body["mime"] as? String ?? ""
+            ]
+            if let bytes = body["bytes"] { fields["firstAppendBytes"] = String(describing: bytes) }
+            DispatchQueue.main.async {
+                AirPlayDiagnostics.shared.record(event: "cast.mse_source_buffer", fields: fields)
+            }
+            return
+        }
         guard ["playlist", "url", "media", "dash"].contains(type),
               let address = body["url"] as? String,
               !address.isEmpty, address.count <= 8000 else { return }
