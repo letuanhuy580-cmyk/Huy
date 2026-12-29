@@ -5,7 +5,7 @@ name: FloatWeb 3.2 HLS Relay (Experimental)
     branches:
       - 'experiment/floatweb-3.2-hls-relay'
     paths:
-      - 'floatweb-3.2/source-parts/**'
+      - 'FloatWeb-tv-fix-patched.zip'
   workflow_dispatch:
 
 permissions:
@@ -27,29 +27,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PARTS="$GITHUB_WORKSPACE/floatweb-3.2/source-parts"
-          ARCHIVE="$RUNNER_TEMP/FloatWeb-tv-fix-patched.zip"
+          ARCHIVE="$GITHUB_WORKSPACE/FloatWeb-tv-fix-patched.zip"
           APP_ROOT="$RUNNER_TEMP/FloatWeb32"
-          python3 - "$PARTS" "$ARCHIVE" <<'PY'
-          import base64
-          import hashlib
-          import sys
-          from pathlib import Path
-
-          source_dir = Path(sys.argv[1])
-          archive_path = Path(sys.argv[2])
-          parts = sorted(source_dir.glob("part-*.b64"))
-          if len(parts) != 14:
-              raise SystemExit(f"Expected 14 source parts, found {len(parts)}")
-          encoded = "".join(part.read_text(encoding="ascii").strip() for part in parts)
-          payload = base64.b64decode(encoded, validate=True)
-          digest = hashlib.sha256(payload).hexdigest()
-          expected = "c176b5e87871870625ad2add4b9f49964bd1a268a4ba023eee130d9b561303d7"
-          if digest != expected:
-              raise SystemExit(f"Source archive SHA-256 mismatch: {digest}")
-          archive_path.write_bytes(payload)
-          print(f"Restored source archive: {len(payload)} bytes; SHA-256 verified")
-          PY
+          test -s "$ARCHIVE"
           mkdir -p "$APP_ROOT"
           unzip -oq "$ARCHIVE" -d "$APP_ROOT"
           test -s "$APP_ROOT/project.yml"
