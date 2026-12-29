@@ -296,8 +296,9 @@ jobs:
 
           path = Path(sys.argv[1])
           source = path.read_text(encoding="utf-8")
-          start_marker = "def replace_once(source: str, old: str, new: str, label: str) -> str:\\n"
-          end_marker = "\\n\\n\\ndef patch_native_diagnostics"
+          nl = chr(10)
+          start_marker = "def replace_once(source: str, old: str, new: str, label: str) -> str:" + nl
+          end_marker = nl * 3 + "def patch_native_diagnostics"
           start = source.find(start_marker)
           end = source.find(end_marker, start)
           if start < 0 or end < 0:
@@ -312,15 +313,17 @@ jobs:
                       method_start = source.find(signature)
                       if method_start < 0:
                           raise SystemExit("active test run log tagging: record method not found")
-                      method_end = source.find("\\n    }\\n", method_start)
+                      method_end = source.find(chr(10) + "    }" + chr(10), method_start)
                       if method_end < 0:
                           raise SystemExit("active test run log tagging: record method end not found")
-                      method = source[method_start:method_end + len("\\n    }")]
+                      closing = chr(10) + "    }"
+                      method = source[method_start:method_end + len(closing)]
                       details_anchor = "        let details = fields.keys.sorted().map { key in"
-                      value_anchor = '            "' + r'\\(key)=\\(fields[key] ?? "")' + '"'
+                      slash = chr(92)
+                      value_anchor = '            "' + slash + '(key)=' + slash + '(fields[key] ?? "")' + '"'
                       if method.count(details_anchor) != 1 or method.count(value_anchor) != 1:
                           raise SystemExit("active test run log tagging: expected unique details and field-value anchors")
-                      run_tagging = "\\n".join([
+                      run_tagging = chr(10).join([
                           "        var enrichedFields = fields",
                           "        lock.lock()",
                           '        if let runID = activeTestRunID, enrichedFields["testRunID"] == nil {',
@@ -328,11 +331,11 @@ jobs:
                           "        }",
                           "        lock.unlock()",
                       ])
-                      method = method.replace(signature, signature + "\\n" + run_tagging, 1)
+                      method = method.replace(signature, signature + chr(10) + run_tagging, 1)
                       method = method.replace(details_anchor, "        let details = enrichedFields.keys.sorted().map { key in", 1)
-                      enriched_value = '            "' + r'\\(key)=\\(enrichedFields[key] ?? "")' + '"'
+                      enriched_value = '            "' + slash + '(key)=' + slash + '(enrichedFields[key] ?? "")' + '"'
                       method = method.replace(value_anchor, enriched_value, 1)
-                      return source[:method_start] + method + source[method_end + len("\\n    }"):]
+                      return source[:method_start] + method + source[method_end + len(closing):]
                   raise SystemExit(f"{label}: expected exactly one anchor, found {count}")
               return source.replace(old, new, 1)
 '''
