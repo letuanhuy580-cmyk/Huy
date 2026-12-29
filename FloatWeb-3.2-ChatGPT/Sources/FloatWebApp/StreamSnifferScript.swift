@@ -68,6 +68,13 @@ enum StreamSnifferScript {
     } catch (_) { return false; }
   };
 
+  const startsLikeDASHManifest = buffer => {
+    try {
+      const head = new Uint8Array(buffer, 0, Math.min(2048, buffer.byteLength));
+      return isDASHManifestText(new TextDecoder("utf-8").decode(head));
+    } catch (_) { return false; }
+  };
+
   const inspectBlob = (url, blob) => {
     try {
       blob.slice(0, 16).text().then(head => {
@@ -88,9 +95,11 @@ enum StreamSnifferScript {
       } else if (kind === "arraybuffer") {
         const buffer = this.response;
         if (buffer && buffer.byteLength <= maxText) {
-          const text = new TextDecoder("utf-8").decode(buffer);
-          if (isPlaylistText(text)) reportPlaylist(url, text);
-          else if (isDASHManifestText(text)) reportDASH(url);
+          if (startsLikePlaylist(buffer)) {
+            reportPlaylist(url, new TextDecoder("utf-8").decode(buffer));
+          } else if (startsLikeDASHManifest(buffer)) {
+            reportDASH(url);
+          }
         }
       } else if (kind === "blob") {
         const blob = this.response;
@@ -178,11 +187,13 @@ enum StreamSnifferScript {
   // Media bytes are not copied, persisted, or changed by this observer.
   const reportedSourceBuffers = new WeakSet();
   const sourceBufferTypes = new WeakMap();
+  const tracedMediaSourcePrototypes = new WeakSet();
+  const tracedAppendBufferPrototypes = new WeakSet();
   const traceMediaSource = Constructor => {
     try {
       if (!Constructor || !Constructor.prototype) return;
       const prototype = Constructor.prototype;
-      if (prototype.__floatWebMSETraceInstalled) return;
+      if (tracedMediaSourcePrototypes.has(prototype)) return;
       const originalAdd = prototype.addSourceBuffer;
       if (typeof originalAdd !== "function") return;
       prototype.addSourceBuffer = function (mimeType) {
@@ -192,7 +203,7 @@ enum StreamSnifferScript {
         try {
           post({ type: "mse", kind: "source_buffer", mime });
           const bufferPrototype = Object.getPrototypeOf(buffer);
-          if (bufferPrototype && !bufferPrototype.__floatWebMSEAppendTraceInstalled &&
+          if (bufferPrototype && !tracedAppendBufferPrototypes.has(bufferPrototype) &&
               typeof bufferPrototype.appendBuffer === "function") {
             const originalAppend = bufferPrototype.appendBuffer;
             bufferPrototype.appendBuffer = function (data) {
@@ -209,12 +220,12 @@ enum StreamSnifferScript {
               }
               return originalAppend.apply(this, arguments);
             };
-            bufferPrototype.__floatWebMSEAppendTraceInstalled = true;
+            tracedAppendBufferPrototypes.add(bufferPrototype);
           }
         } catch (_) {}
         return buffer;
       };
-      prototype.__floatWebMSETraceInstalled = true;
+      tracedMediaSourcePrototypes.add(prototype);
     } catch (_) {}
   };
   traceMediaSource(window.MediaSource);
