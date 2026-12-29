@@ -834,6 +834,18 @@ final class BrowserViewController: UIViewController {
                     fallbackPage: pageURL ?? webView.url,
                     fallbackUserAgent: userAgent
                 )
+                AirPlayDiagnostics.shared.record(event: "cast.stream_selected", fields: [
+                    "kind": captured.isDirectMedia ? "direct_media" : "hls",
+                    "sourceKind": captured.address.lowercased().hasPrefix("blob:") ? "blob" : (captured.url == nil ? "local_or_unknown" : "https"),
+                    "sourceHost": captured.url?.host ?? "local",
+                    "videoSeconds": String(format: "%.1f", duration.isFinite ? duration : 0),
+                    "candidateSeconds": String(format: "%.1f", captured.duration.isFinite ? captured.duration : 0),
+                    "live": String(captured.isLive),
+                    "playlistTextCaptured": String(captured.text != nil),
+                    "playlistBytes": String(captured.text?.utf8.count ?? 0),
+                    "capturedPlaylistCount": String(stream.capturedPlaylists.count),
+                    "fairPlay": String(captured.hasFairPlay)
+                ])
                 let controller = CastViewController(stream: stream, startTime: captured.isLive ? 0 : position)
                 var pagePausedForExternalPlayback = false
                 controller.onExternalPlaybackChanged = { [weak webView] active in
