@@ -225,7 +225,9 @@ final class StreamRegistry {
                     let value = line[durationRange.upperBound...].prefix(while: { $0 != "," })
                     partialSegmentDuration += Double(value) ?? 0
                 }
-                if line.hasPrefix("#EXT-X-ENDLIST") { ended = true }
+                if line.hasPrefix("#EXT-X-ENDLIST") || line.uppercased().hasPrefix("#EXT-X-PLAYLIST-TYPE:VOD") {
+                    ended = true
+                }
                 if line.contains("skd://") { hasFairPlay = true }
             } else if expectsVariant && !line.isEmpty {
                 expectsVariant = false
