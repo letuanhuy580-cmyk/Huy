@@ -25,9 +25,10 @@ final class CastViewController: UIViewController {
     private var resumeAt: Double
     private var didSeek = false
     private var isTornDown = false
-    private var lastExternalPlaybackActive = false
+    private var lastConfirmedExternalPlaybackActive = false
     private var hasActivatedExternalPlayback = false
     private var externalObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private var itemObservation: NSKeyValueObservation?
 
     init(stream: CastStream, startTime: Double) {
@@ -160,9 +161,9 @@ final class CastViewController: UIViewController {
     }
 
     private func updateHint() {
-        hintLabel.text = player.isExternalPlaybackActive
+        hintLabel.text = lastConfirmedExternalPlaybackActive
             ? "TV đang nhận hình. Giữ FloatWeb mở trong lúc xem."
-            : "Bấm biểu tượng AirPlay ở góc trên rồi chọn TV."
+            : "Chọn TV bằng nút AirPlay; video trên iPhone vẫn được giữ trong lúc chờ."
     }
 
     // MARK: - Playback
@@ -240,7 +241,7 @@ final class CastViewController: UIViewController {
                 didSeek = true
                 player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
             }
-            updateHint()
+            refreshExternalPlaybackState(reason: "item_ready")
         case .failed:
             tryNextMethod(reason: describe(item.error))
         default:
@@ -272,33 +273,55 @@ final class CastViewController: UIViewController {
     // MARK: - Observers
 
     private func observePlayer() {
-        externalObservation = player.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] observed, _ in
-            DispatchQueue.main.async {
-                guard let self, !self.isTornDown else { return }
-                let active = observed.isExternalPlaybackActive
-                AirPlayDiagnostics.shared.record(
-                    event: "cast.external_playback",
-                    fields: ["active": String(active)]
-                )
-                if active != self.lastExternalPlaybackActive {
-                    self.lastExternalPlaybackActive = active
-                    if active {
-                        self.hasActivatedExternalPlayback = true
-                    }
-                    self.player.isMuted = !active
-                    // Do not pause the page until an external route is confirmed.
-                    // If that route later drops, resume the page and mute the local fallback.
-                    if active || self.hasActivatedExternalPlayback {
-                        self.onExternalPlaybackChanged?(active)
-                    }
-                }
-                self.updateHint()
-            }
+        externalObservation = player.observe(\.isExternalPlaybackActive, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refreshExternalPlaybackState(reason: "external_playback_kvo") }
         }
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refreshExternalPlaybackState(reason: "time_control_kvo") }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(audioRouteChanged(_:)),
+                                               name: AVAudioSession.routeChangeNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(playbackFailed(_:)),
                                                name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(errorLogged(_:)),
                                                name: .AVPlayerItemNewErrorLogEntry, object: nil)
+    }
+
+    @objc private func audioRouteChanged(_ notification: Notification) {
+        refreshExternalPlaybackState(reason: "audio_route_changed")
+    }
+
+    /// A raw AVPlayer external-playback flag is not enough: the item must be ready and playing,
+    /// and the active audio route must actually be AirPlay before the page is paused.
+    private func refreshExternalPlaybackState(reason: String) {
+        guard !isTornDown else { return }
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let outputNames = outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let hasAirPlayAudioRoute = outputs.contains { $0.portType == .airPlay }
+        let itemReady = player.currentItem?.status == .readyToPlay
+        let isPlaying = player.timeControlStatus == .playing
+        let rawExternalPlayback = player.isExternalPlaybackActive
+        let confirmed = rawExternalPlayback && hasAirPlayAudioRoute && itemReady && isPlaying
+
+        AirPlayDiagnostics.shared.record(event: "cast.external_playback_check", fields: [
+            "rawActive": String(rawExternalPlayback),
+            "confirmed": String(confirmed),
+            "airPlayAudioRoute": String(hasAirPlayAudioRoute),
+            "itemReady": String(itemReady),
+            "playing": String(isPlaying),
+            "outputs": outputNames.isEmpty ? "none" : outputNames,
+            "reason": reason
+        ])
+
+        player.isMuted = !confirmed
+        if confirmed != lastConfirmedExternalPlaybackActive {
+            lastConfirmedExternalPlaybackActive = confirmed
+            if confirmed { hasActivatedExternalPlayback = true }
+            if confirmed || hasActivatedExternalPlayback {
+                onExternalPlaybackChanged?(confirmed)
+            }
+        }
+        updateHint()
     }
 
     @objc private func playbackFailed(_ notification: Notification) {
@@ -346,6 +369,7 @@ final class CastViewController: UIViewController {
         attempt += 1
         NotificationCenter.default.removeObserver(self)
         externalObservation = nil
+        timeControlObservation = nil
         itemObservation = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
