@@ -289,6 +289,57 @@ jobs:
           path.write_text(source, encoding="utf-8")
           print("Patcher now reconciles event fields without indentation-sensitive insertion.")
           PY
+          # Adapt native run-ID enrichment to the authoritative record() body while preserving its clock fields.
+          python3 - "$PATCH_ROOT/patch_observer_build.py" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+          start_marker = "def replace_once(source: str, old: str, new: str, label: str) -> str:\\n"
+          end_marker = "\\n\\n\\ndef patch_native_diagnostics"
+          start = source.find(start_marker)
+          end = source.find(end_marker, start)
+          if start < 0 or end < 0:
+              raise SystemExit("Could not locate observer build helper boundaries")
+
+          replacement = '''def replace_once(source: str, old: str, new: str, label: str) -> str:
+              count = source.count(old)
+              if count != 1:
+                  if label == "active test run log tagging" and count == 0:
+                      # Preserve source-specific timestamp/monotonic diagnostics while enriching fields.
+                      signature = "    func record(event: String, fields: [String: String] = [:]) {"
+                      method_start = source.find(signature)
+                      if method_start < 0:
+                          raise SystemExit("active test run log tagging: record method not found")
+                      method_end = source.find("\\n    }\\n", method_start)
+                      if method_end < 0:
+                          raise SystemExit("active test run log tagging: record method end not found")
+                      method = source[method_start:method_end + len("\\n    }")]
+                      details_anchor = "        let details = fields.keys.sorted().map { key in"
+                      value_anchor = '            "' + r'\\(key)=\\(fields[key] ?? "")' + '"'
+                      if method.count(details_anchor) != 1 or method.count(value_anchor) != 1:
+                          raise SystemExit("active test run log tagging: expected unique details and field-value anchors")
+                      run_tagging = "\\n".join([
+                          "        var enrichedFields = fields",
+                          "        lock.lock()",
+                          '        if let runID = activeTestRunID, enrichedFields["testRunID"] == nil {',
+                          '            enrichedFields["testRunID"] = runID',
+                          "        }",
+                          "        lock.unlock()",
+                      ])
+                      method = method.replace(signature, signature + "\\n" + run_tagging, 1)
+                      method = method.replace(details_anchor, "        let details = enrichedFields.keys.sorted().map { key in", 1)
+                      enriched_value = '            "' + r'\\(key)=\\(enrichedFields[key] ?? "")' + '"'
+                      method = method.replace(value_anchor, enriched_value, 1)
+                      return source[:method_start] + method + source[method_end + len("\\n    }"):]
+                  raise SystemExit(f"{label}: expected exactly one anchor, found {count}")
+              return source.replace(old, new, 1)
+'''
+          source = source[:start] + replacement + source[end:]
+          path.write_text(source, encoding="utf-8")
+          print("Native test-run tagging now preserves the source record() clock fields.")
+          PY
           if ! python3 -m py_compile "$PATCH_ROOT/patch_observer.py" "$PATCH_ROOT/patch_observer_build.py"; then
             echo "### Patch helper syntax context" >> "$GITHUB_STEP_SUMMARY"
             nl -ba "$PATCH_ROOT/patch_observer.py" | sed -n '500,550p' >> "$GITHUB_STEP_SUMMARY"
