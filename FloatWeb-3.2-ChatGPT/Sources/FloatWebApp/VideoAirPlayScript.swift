@@ -193,7 +193,8 @@ enum VideoAirPlayScript {
 
   const consumePlayerPointer = event => {
     if (!event || !event.isTrusted) return;
-    event.preventDefault();
+    // Stop the event from reaching the player's ad overlay without cancelling the
+    // browser's own button activation; click is handled separately below.
     event.stopPropagation();
     event.stopImmediatePropagation();
     if (event.type === "pointerdown") {

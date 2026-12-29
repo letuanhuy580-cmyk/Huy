@@ -1167,7 +1167,8 @@ extension BrowserViewController: WKNavigationDelegate {
 
         if hasRecentTrustedPlayerGesture(in: webView),
            navigationAction.targetFrame?.isMainFrame == true,
-           ["linkActivated", "other"].contains(String(describing: navigationAction.navigationType)) {
+           (navigationAction.navigationType == .linkActivated ||
+            navigationAction.navigationType == .other) {
             let destinationHost = target.host?.lowercased() ?? ""
             let sourceHost = navigationAction.sourceFrame.securityOrigin.host.lowercased()
             let pageHost = webView.url?.host?.lowercased() ?? ""
