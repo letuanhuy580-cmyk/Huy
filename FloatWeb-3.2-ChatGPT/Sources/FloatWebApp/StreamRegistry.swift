@@ -42,15 +42,15 @@ struct StreamRequestContext {
 
 /// The stream picked for the TV.
 struct CastStream {
-    let url: URL?                               // http(s) address of the playlist or media file
-    let playlistText: String?                   // captured copy, for addresses that cannot be fetched again
+    let url: URL?
+    let playlistText: String?
     let baseURL: URL
     let isHLS: Bool
     let capturedPlaylists: [String: String]
     let context: StreamRequestContext
 }
 
-/// One playlist or media address reported by StreamSnifferScript.
+/// One manifest or media address reported by StreamSnifferScript.
 struct CapturedStream {
     let address: String
     let baseURL: URL
@@ -58,6 +58,7 @@ struct CapturedStream {
     var pageURL: URL?
     var userAgent: String?
     var isDirectMedia = false
+    var isDASHManifest = false
     var isMaster = false
     var variants: [String] = []
     var duration = 0.0
@@ -91,17 +92,20 @@ struct CapturedStream {
     }
 }
 
-/// Streams seen by each web view, and the choice of which one belongs to the video on screen.
-/// Addresses stay in memory only; the log records the host and the kind of stream.
+/// Streams are isolated by web view AND by the frame that reported them.
+/// A player in one iframe must never borrow an unrelated iframe's ad or manifest.
 final class StreamRegistry {
     private var streams: [ObjectIdentifier: [CapturedStream]] = [:]
     private var counter = 0
-    private let limit = 80
+    private let limit = 120
 
-    func add(_ body: [String: Any], type: String, from webView: WKWebView) {
-        guard ["playlist", "url", "media"].contains(type),
-              let address = body["url"] as? String, !address.isEmpty, address.count <= 8000 else { return }
-        let page = (body["page"] as? String).flatMap { URL(string: $0) }
+    func add(_ body: [String: Any], type: String, from webView: WKWebView, frameURL: URL? = nil) {
+        guard ["playlist", "url", "media", "dash"].contains(type),
+              let address = body["url"] as? String,
+              !address.isEmpty, address.count <= 8000 else { return }
+
+        let reportedPage = (body["page"] as? String).flatMap { URL(string: $0) }
+        let page = reportedPage ?? frameURL
         let isLocal = address.hasPrefix("blob:") || address.hasPrefix("data:")
         guard let base = isLocal ? page : URL(string: address) else { return }
 
@@ -109,7 +113,9 @@ final class StreamRegistry {
         entry.pageURL = page
         entry.userAgent = body["ua"] as? String
         entry.isDirectMedia = type == "media" && !address.lowercased().contains(".m3u8")
+        entry.isDASHManifest = type == "dash"
         entry.duration = body["duration"] as? Double ?? 0
+
         if type == "playlist", let text = body["text"] as? String, text.utf8.count <= 4_000_000 {
             let info = Self.analyse(text, base: base)
             entry.text = text
@@ -124,63 +130,124 @@ final class StreamRegistry {
         var list = streams[key] ?? []
         counter += 1
         entry.order = counter
-        if let index = list.firstIndex(where: { $0.address == address }) {
-            // An address-only report must not wipe out a captured playlist.
-            if entry.text == nil { return }
+
+        if let index = list.firstIndex(where: {
+            $0.address == address && Self.sameFrame($0.pageURL, page)
+        }) {
+            // An address-only report must not wipe out an already captured playlist.
+            if entry.text == nil && !entry.isDASHManifest { return }
             list[index] = entry
         } else {
             list.append(entry)
             logCapture(entry, type: type)
         }
+
         if list.count > limit {
-            list.remove(at: list.firstIndex(where: { !$0.isMaster }) ?? 0)
+            let removable = list.firstIndex(where: { !$0.isMaster && !$0.isDASHManifest }) ?? 0
+            list.remove(at: removable)
         }
         streams[key] = list
+
+        if type == "dash" {
+            DispatchQueue.main.async {
+                AirPlayDiagnostics.shared.record(event: "cast.dash_manifest_detected", fields: [
+                    "host": URL(string: address)?.host ?? "unknown",
+                    "page": page?.host ?? "unknown"
+                ])
+            }
+        }
     }
 
     func reset(for webView: WKWebView) {
         streams[ObjectIdentifier(webView)] = nil
     }
 
-    func playlistTexts(for webView: WKWebView) -> [String: String] {
+    func playlistTexts(for webView: WKWebView, pageURL: URL? = nil) -> [String: String] {
         var texts: [String: String] = [:]
         for item in streams[ObjectIdentifier(webView)] ?? [] {
+            guard !item.isDASHManifest, Self.sameFrame(item.pageURL, pageURL) else { continue }
             if let text = item.text { texts[item.address] = text }
         }
         return texts
     }
 
-    /// Advertisement playlists are short, so a playlist whose length matches the tapped video
-    /// wins over whatever was loaded last.
-    func candidate(for webView: WKWebView, duration: Double, directAddress: String?) -> CapturedStream? {
-        let all = (streams[ObjectIdentifier(webView)] ?? []).sorted { $0.order > $1.order }
+    func summary(for webView: WKWebView, pageURL: URL?) -> [String: String] {
+        let all = (streams[ObjectIdentifier(webView)] ?? []).filter {
+            Self.sameFrame($0.pageURL, pageURL)
+        }
+        return [
+            "page": pageURL?.host ?? "unknown",
+            "candidates": String(all.filter { !$0.isDASHManifest }.count),
+            "hls": String(all.filter { !$0.isDirectMedia && !$0.isDASHManifest }.count),
+            "direct": String(all.filter { $0.isDirectMedia }.count),
+            "dash": String(all.filter { $0.isDASHManifest }.count)
+        ]
+    }
+
+    /// Select only streams reported by the frame containing the tapped video.
+    /// Prefer a duration-matched variant; never fall back to another iframe's stream.
+    func candidate(for webView: WKWebView, duration: Double, directAddress: String?,
+                   pageURL: URL?) -> CapturedStream? {
+        let all = (streams[ObjectIdentifier(webView)] ?? [])
+            .filter { Self.sameFrame($0.pageURL, pageURL) }
+            .sorted { $0.order > $1.order }
+
         if let directAddress, !directAddress.isEmpty, let url = URL(string: directAddress) {
             if let known = all.first(where: { $0.address == directAddress }) { return known }
             var entry = CapturedStream(address: directAddress, baseURL: url)
+            entry.pageURL = pageURL
             entry.isDirectMedia = !directAddress.lowercased().contains(".m3u8")
             return entry
         }
-        let playlists = all.filter { !$0.isDirectMedia }
+
+        let eligible = all.filter { !$0.isDASHManifest }
+        let playlists = eligible.filter { !$0.isDirectMedia }
         let masters = playlists.filter { $0.isMaster }
-        let media = playlists.filter { !$0.isMaster && $0.duration > 0 }
-        if duration > 30 {
+        let mediaPlaylists = playlists.filter { !$0.isMaster && $0.duration > 0 }
+        let directMedia = eligible.filter { $0.isDirectMedia && $0.duration > 0 }
+
+        if duration > 0 {
             let tolerance = max(10, duration * 0.02)
-            let matching = media.filter { abs($0.duration - duration) <= tolerance }
+            if let match = directMedia.first(where: { abs($0.duration - duration) <= tolerance }) {
+                return match
+            }
+            let matching = mediaPlaylists.filter { abs($0.duration - duration) <= tolerance }
             if let first = matching.first {
-                let owner = masters.first { master in
+                return masters.first(where: { master in
                     matching.contains { master.lists($0.address) }
-                }
-                return owner ?? first
+                }) ?? first
             }
         }
+
         if let master = masters.first { return master }
-        if let longest = media.max(by: { $0.duration < $1.duration }) { return longest }
-        return playlists.first ?? all.first
+        if let longest = mediaPlaylists.max(by: { $0.duration < $1.duration }) { return longest }
+
+        // Only retain a direct media fallback when it is the sole source reported by this frame.
+        if playlists.isEmpty, let direct = directMedia.first { return direct }
+
+        // A captured live HLS playlist may have no EXTINF duration. This is safer than choosing
+        // an unrelated MP4 advertisement from the same web view.
+        if let capturedPlaylist = playlists.first(where: { $0.text != nil }) {
+            return capturedPlaylist
+        }
+        if let hlsAddress = playlists.first(where: {
+            URL(string: $0.address)?.pathExtension.lowercased() == "m3u8"
+        }) {
+            return hlsAddress
+        }
+        return nil
+    }
+
+    private static func sameFrame(_ lhs: URL?, _ rhs: URL?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        return lhs.host?.lowercased() == rhs.host?.lowercased() && lhs.port == rhs.port
     }
 
     private func logCapture(_ entry: CapturedStream, type: String) {
         let kind: String
-        if entry.isMaster {
+        if entry.isDASHManifest {
+            kind = "dash_manifest"
+        } else if entry.isMaster {
             kind = "hls_master"
         } else if entry.text != nil {
             kind = "hls_media"
@@ -194,7 +261,7 @@ final class StreamRegistry {
             "report": type,
             "host": entry.url?.host ?? "local",
             "page": entry.pageURL?.host ?? "unknown",
-            "seconds": String(format: "%.0f", entry.duration),
+            "seconds": String(format: "%.1f", entry.duration),
             "live": String(entry.isLive),
             "fairPlay": String(entry.hasFairPlay)
         ]
@@ -234,8 +301,6 @@ final class StreamRegistry {
                 if let url = resolve(line, against: base) { variants.append(url.absoluteString) }
             }
         }
-        // Low-latency HLS may publish EXT-X-PART entries without EXTINF segments.
-        // Use their duration only when no complete-segment duration was present to avoid double counting.
         let measuredDuration = duration > 0 ? duration : partialSegmentDuration
         return (isMaster, variants, measuredDuration, !isMaster && !ended, hasFairPlay)
     }
