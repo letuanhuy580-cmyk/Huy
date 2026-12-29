@@ -754,8 +754,9 @@ final class BrowserViewController: UIViewController {
         guard let body = message.body as? [String: Any],
               let type = body["type"] as? String,
               let webView = message.webView else { return }
+        let frameURL = message.frameInfo.request.url
         guard type == "cast" else {
-            streamRegistry.add(body, type: type, from: webView)
+            streamRegistry.add(body, type: type, from: webView, frameURL: frameURL)
             return
         }
         // The page can post messages by itself, so the cast screen only opens right after a real tap.
@@ -765,8 +766,10 @@ final class BrowserViewController: UIViewController {
             duration: body["duration"] as? Double ?? 0,
             position: body["currentTime"] as? Double ?? 0,
             directURL: body["url"] as? String,
-            pageURL: (body["page"] as? String).flatMap { URL(string: $0) },
-            userAgent: body["ua"] as? String
+            pageURL: (body["page"] as? String).flatMap { URL(string: $0) } ?? frameURL,
+            userAgent: body["ua"] as? String,
+            sourceKind: body["sourceKind"] as? String,
+            mediaID: body["mediaID"] as? String
         )
     }
 
@@ -814,11 +817,28 @@ final class BrowserViewController: UIViewController {
     }
 
     private func startCast(from webView: WKWebView, duration: Double, position: Double,
-                           directURL: String?, pageURL: URL?, userAgent: String?) {
+                           directURL: String?, pageURL: URL?, userAgent: String?,
+                           sourceKind: String? = nil, mediaID: String? = nil) {
         guard castController == nil else { return }
-        guard let captured = streamRegistry.candidate(for: webView, duration: duration, directAddress: directURL) else {
-            AirPlayDiagnostics.shared.record(event: "cast.no_stream", fields: ["host": webView.url?.host ?? "unknown"])
-            showNotice("Chưa bắt được link video. Cho video chạy vài giây, hoặc tải lại trang rồi thử lại.", seconds: 4)
+        let framePage = pageURL ?? webView.url
+        guard let captured = streamRegistry.candidate(
+            for: webView,
+            duration: duration,
+            directAddress: directURL,
+            pageURL: framePage
+        ) else {
+            var fields = streamRegistry.summary(for: webView, pageURL: framePage)
+            fields["host"] = framePage?.host ?? "unknown"
+            fields["sourceKind"] = sourceKind ?? "unknown"
+            fields["mediaID"] = mediaID ?? "unknown"
+            AirPlayDiagnostics.shared.record(event: "cast.no_stream", fields: fields)
+            if (Int(fields["dash"] ?? "0") ?? 0) > 0 {
+                showNotice("Video đang dùng DASH; FloatWeb chưa có nguồn HLS/MP4 tương thích để truyền.", seconds: 5)
+            } else if sourceKind == "blob" || sourceKind == "managed_media_source" {
+                showNotice("Video đang phát qua MediaSource/Blob nhưng FloatWeb chưa thu được link truyền HLS/MP4.", seconds: 5)
+            } else {
+                showNotice("Chưa tìm được nguồn HLS/MP4 của video này để truyền.", seconds: 4)
+            }
             return
         }
         guard !captured.hasFairPlay else {
@@ -830,8 +850,8 @@ final class BrowserViewController: UIViewController {
                 guard let self, let webView, self.castController == nil else { return }
                 let stream = captured.castStream(
                     cookies: cookies,
-                    capturedPlaylists: self.streamRegistry.playlistTexts(for: webView),
-                    fallbackPage: pageURL ?? webView.url,
+                    capturedPlaylists: self.streamRegistry.playlistTexts(for: webView, pageURL: framePage),
+                    fallbackPage: framePage,
                     fallbackUserAgent: userAgent
                 )
                 AirPlayDiagnostics.shared.record(event: "cast.stream_selected", fields: [
@@ -844,6 +864,7 @@ final class BrowserViewController: UIViewController {
                     "playlistTextCaptured": String(captured.text != nil),
                     "playlistBytes": String(captured.text?.utf8.count ?? 0),
                     "capturedPlaylistCount": String(stream.capturedPlaylists.count),
+                    "framePage": framePage?.host ?? "unknown",
                     "fairPlay": String(captured.hasFairPlay)
                 ])
                 let controller = CastViewController(stream: stream, startTime: captured.isLive ? 0 : position)
