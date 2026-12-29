@@ -27,6 +27,7 @@ final class CastViewController: UIViewController {
     private var isTornDown = false
     private var lastConfirmedExternalPlaybackActive = false
     private var hasActivatedExternalPlayback = false
+    private var externalConfirmationWorkItem: DispatchWorkItem?
     private var externalObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var itemObservation: NSKeyValueObservation?
@@ -170,6 +171,12 @@ final class CastViewController: UIViewController {
 
     private func playCurrentMethod() {
         guard !isTornDown else { return }
+        cancelPendingExternalConfirmation()
+        if lastConfirmedExternalPlaybackActive {
+            lastConfirmedExternalPlaybackActive = false
+            player.isMuted = true
+            onExternalPlaybackChanged?(false)
+        }
         attempt += 1
         didSeek = false
         itemObservation = nil
@@ -291,8 +298,8 @@ final class CastViewController: UIViewController {
         refreshExternalPlaybackState(reason: "audio_route_changed")
     }
 
-    /// A raw AVPlayer external-playback flag is not enough: the item must be ready and playing,
-    /// and the active audio route must actually be AirPlay before the page is paused.
+    /// A raw AVPlayer external-playback flag is not enough. Require a stable, ready,
+    /// actively-playing external route before pausing the browser's video.
     private func refreshExternalPlaybackState(reason: String) {
         guard !isTornDown else { return }
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
@@ -306,6 +313,7 @@ final class CastViewController: UIViewController {
         AirPlayDiagnostics.shared.record(event: "cast.external_playback_check", fields: [
             "rawActive": String(rawExternalPlayback),
             "confirmed": String(confirmed),
+            "stableActive": String(lastConfirmedExternalPlaybackActive),
             "airPlayAudioRoute": String(hasAirPlayAudioRoute),
             "itemReady": String(itemReady),
             "playing": String(isPlaying),
@@ -313,15 +321,60 @@ final class CastViewController: UIViewController {
             "reason": reason
         ])
 
-        player.isMuted = !confirmed
-        if confirmed != lastConfirmedExternalPlaybackActive {
-            lastConfirmedExternalPlaybackActive = confirmed
-            if confirmed { hasActivatedExternalPlayback = true }
-            if confirmed || hasActivatedExternalPlayback {
-                onExternalPlaybackChanged?(confirmed)
+        if confirmed {
+            scheduleExternalPlaybackConfirmation()
+        } else {
+            cancelPendingExternalConfirmation()
+            if lastConfirmedExternalPlaybackActive {
+                lastConfirmedExternalPlaybackActive = false
+                player.isMuted = true
+                onExternalPlaybackChanged?(false)
             }
         }
+
+        // Do not hand audio away on a transient KVO state that may immediately fail.
+        player.isMuted = !lastConfirmedExternalPlaybackActive
         updateHint()
+    }
+
+    private func scheduleExternalPlaybackConfirmation() {
+        guard !lastConfirmedExternalPlaybackActive, externalConfirmationWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            self.externalConfirmationWorkItem = nil
+            let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            let hasAirPlayAudioRoute = outputs.contains { $0.portType == .airPlay }
+            let ready = self.player.currentItem?.status == .readyToPlay
+            let playing = self.player.timeControlStatus == .playing
+            let active = self.player.isExternalPlaybackActive
+            let stable = active && hasAirPlayAudioRoute && ready && playing
+
+            AirPlayDiagnostics.shared.record(event: "cast.external_playback_stability_check", fields: [
+                "stable": String(stable),
+                "rawActive": String(active),
+                "airPlayAudioRoute": String(hasAirPlayAudioRoute),
+                "itemReady": String(ready),
+                "playing": String(playing)
+            ])
+
+            guard stable else {
+                self.refreshExternalPlaybackState(reason: "stability_check_failed")
+                return
+            }
+
+            self.lastConfirmedExternalPlaybackActive = true
+            self.hasActivatedExternalPlayback = true
+            self.player.isMuted = false
+            self.onExternalPlaybackChanged?(true)
+            self.updateHint()
+        }
+        externalConfirmationWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.25, execute: work)
+    }
+
+    private func cancelPendingExternalConfirmation() {
+        externalConfirmationWorkItem?.cancel()
+        externalConfirmationWorkItem = nil
     }
 
     @objc private func playbackFailed(_ notification: Notification) {
@@ -368,6 +421,7 @@ final class CastViewController: UIViewController {
         isTornDown = true
         attempt += 1
         NotificationCenter.default.removeObserver(self)
+        cancelPendingExternalConfirmation()
         externalObservation = nil
         timeControlObservation = nil
         itemObservation = nil
