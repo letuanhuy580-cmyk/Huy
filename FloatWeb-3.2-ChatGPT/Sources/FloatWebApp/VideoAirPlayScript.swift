@@ -92,13 +92,23 @@ enum VideoAirPlayScript {
   const requestNativeCast = (video, source) => {
     report("page.video_airplay.native_cast_requested", video);
     try {
+      const mediaSourceName = video.srcObject && video.srcObject.constructor
+        ? String(video.srcObject.constructor.name || "MediaSource") : "";
+      const sourceKind = /^blob:/i.test(source)
+        ? (mediaSourceName.toLowerCase().includes("managed") ? "managed_media_source" : "blob")
+        : (/^https?:/i.test(source) ? "https" : "empty");
       window.webkit.messageHandlers.floatwebStream.postMessage({
         type: "cast",
         url: /^https?:/i.test(source) ? source : "",
         duration: Number.isFinite(video.duration) ? video.duration : 0,
         currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
         page: location.href,
-        ua: navigator.userAgent
+        ua: navigator.userAgent,
+        sourceKind: sourceKind,
+        mediaID: video.dataset.floatwebAirPlayDiagId || "untracked",
+        videoWidth: video.videoWidth || 0,
+        videoHeight: video.videoHeight || 0,
+        readyState: video.readyState || 0
       });
     } catch (_) {}
   };
