@@ -313,7 +313,8 @@ final class StreamRegistry {
                     duration += Double(line.dropFirst(8).prefix(while: { $0 != "," })) ?? 0
                 }
                 if line.hasPrefix("#EXT-X-PART:") {
-                    hasPartURI = hasPartURI || line.contains("URI=\\\"")
+                    // HLS requires a URI attribute on each EXT-X-PART tag.
+                    hasPartURI = true
                     if let durationRange = line.range(of: "DURATION=") {
                         let value = line[durationRange.upperBound...].prefix(while: { $0 != "," })
                         partialSegmentDuration += Double(value) ?? 0

@@ -300,6 +300,8 @@ final class HLSProxyServer {
         }
         fetch(url, range: nil) { [weak self] data, response, error in
             guard let self else { return }
+            // A newer page-captured live snapshot may have arrived while this request was in flight.
+            let latestCapturedText = self.capturedPlaylists[url.absoluteString] ?? resource.text
             let status = response?.statusCode ?? 0
             if let data, (200..<300).contains(status), Self.isPlaylist(data) {
                 let text = String(decoding: data, as: UTF8.self)
@@ -321,10 +323,10 @@ final class HLSProxyServer {
                 "host": url.host ?? "unknown",
                 "status": String(status),
                 "error": error?.localizedDescription ?? "none",
-                "usedCapturedCopy": String(capturedText != nil),
+                "usedCapturedCopy": String(latestCapturedText != nil),
                 "futureFetchSuppressed": String(status == 401 || status == 403)
             ])
-            if let text = capturedText, Self.isPlayablePlaylist(text) {
+            if let text = latestCapturedText, Self.isPlayablePlaylist(text) {
                 self.sendPlaylist(text, base: resource.base, on: connection, headOnly: headOnly)
             } else {
                 self.note("cast.proxy_playlist_invalid", [
@@ -379,7 +381,7 @@ final class HLSProxyServer {
             "segmentCount": String(segments.count),
             "extInfCount": String(extInfCount),
             "hasTargetDuration": String(lines.contains(where: { $0.hasPrefix("#EXT-X-TARGETDURATION:") })),
-            "hasPartURI": String(parts.contains(where: { $0.contains("URI=\\\"") })),
+            "hasPartURI": String(!parts.isEmpty),
             "longestLineBytes": String(longestLineBytes),
             "tagSummary": tagNames.joined(separator: ","),
             "partCount": String(parts.count),
@@ -399,14 +401,13 @@ final class HLSProxyServer {
         let lines = text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        guard lines.first(where: { !$0.isEmpty }) == "#EXTM3U" else { return false }
+        // Accept a leading UTF-8 BOM; sendPlaylist removes it before delivery.
+        guard lines.first(where: { !$0.isEmpty })?.hasSuffix("#EXTM3U") == true else { return false }
         let hasVariant = lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") })
             && lines.contains(where: { !$0.hasPrefix("#") })
         let hasMediaSegments = lines.contains(where: { $0.hasPrefix("#EXTINF:") })
             && lines.contains(where: { !$0.hasPrefix("#") })
-        let hasLowLatencyParts = lines.contains(where: {
-            $0.hasPrefix("#EXT-X-PART:") && $0.contains("URI=\\\"")
-        })
+        let hasLowLatencyParts = lines.contains(where: { $0.hasPrefix("#EXT-X-PART:") })
         return hasVariant || hasMediaSegments || hasLowLatencyParts
     }
 
