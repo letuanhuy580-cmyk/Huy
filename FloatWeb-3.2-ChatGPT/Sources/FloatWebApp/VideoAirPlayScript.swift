@@ -191,13 +191,23 @@ enum VideoAirPlayScript {
     window.setInterval(positionControl, 500);
   };
 
-  button.addEventListener("pointerdown", event => {
-    const video = positionControl() || chooseVideo();
-    report("page.video_airplay.control_pointerdown", video, {
-      trustedGesture: !!event.isTrusted,
-      pointerType: event.pointerType || "unknown"
-    });
-  }, { passive: true });
+  const consumePlayerPointer = event => {
+    if (!event || !event.isTrusted) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    if (event.type === "pointerdown") {
+      const video = positionControl() || chooseVideo();
+      report("page.video_airplay.control_pointerdown", video, {
+        trustedGesture: true,
+        pointerType: event.pointerType || "unknown",
+        playerEventShielded: true
+      });
+    }
+  };
+  ["pointerdown", "pointerup", "touchstart", "touchend", "mousedown", "mouseup"].forEach(type => {
+    button.addEventListener(type, consumePlayerPointer, { capture: true, passive: false });
+  });
   button.addEventListener("click", event => {
     event.preventDefault();
     event.stopPropagation();

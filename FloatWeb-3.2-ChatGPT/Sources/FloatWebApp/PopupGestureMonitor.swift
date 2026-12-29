@@ -22,16 +22,27 @@ enum BrowserScripts {
       if (window.__floatWebGestureMonitorInstalled) return;
       window.__floatWebGestureMonitorInstalled = true;
       let lastPost = 0;
+      const playerSelector = [
+        "video", "audio", ".jwplayer", ".jwplayer-container", ".jw-video",
+        ".plyr", ".video-js", ".vjs-control-bar", ".vjs-ad-playing",
+        ".dplayer", ".dplayer-controller", ".artplayer-app",
+        ".fp-player", ".flowplayer", ".video-player", ".media-player",
+        "[data-player]"
+      ].join(",");
       const mark = function (event) {
         if (!event || event.isTrusted !== true) return;
         const now = Date.now();
-        if (now - lastPost < 100) return;
+        if (now - lastPost < 80) return;
         lastPost = now;
+        const target = event.target instanceof Element
+          ? event.target : (event.target && event.target.parentElement);
+        const inVideoPlayer = !!(target && target.closest && target.closest(playerSelector));
         try {
           window.webkit.messageHandlers.floatWebTrustedGesture.postMessage({
             trusted: true,
             eventType: String(event.type || "input"),
-            frameOrigin: String(location.origin || "")
+            frameOrigin: String(location.origin || ""),
+            inVideoPlayer: inVideoPlayer
           });
         } catch (_) {}
       };

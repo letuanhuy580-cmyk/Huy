@@ -226,11 +226,16 @@ final class StreamRegistry {
         let directMedia = eligible.filter { $0.isDirectMedia && $0.duration > 0 }
 
         if duration > 0 {
-            let tolerance = max(10, duration * 0.02)
-            if let match = directMedia.first(where: { abs($0.duration - duration) <= tolerance }) {
+            let directTolerance = max(3, duration * 0.005)
+            if let match = directMedia.first(where: {
+                abs($0.duration - duration) <= directTolerance
+            }) {
                 return match
             }
-            let matching = mediaPlaylists.filter { abs($0.duration - duration) <= tolerance }
+            let playlistTolerance = max(5, duration * 0.01)
+            let matching = mediaPlaylists.filter {
+                abs($0.duration - duration) <= playlistTolerance
+            }
             if let first = matching.first {
                 return masters.first(where: { master in
                     matching.contains { master.lists($0.address) }
@@ -241,8 +246,9 @@ final class StreamRegistry {
         if let master = masters.first { return master }
         if let longest = mediaPlaylists.max(by: { $0.duration < $1.duration }) { return longest }
 
-        // Only retain a direct media fallback when it is the sole source reported by this frame.
-        if playlists.isEmpty, let direct = directMedia.first { return direct }
+        // Do not guess a direct media resource when it does not duration-match the tapped
+        // element. A video frame can load ad creatives or previews from the same iframe;
+        // choosing one of those would replace the actual MSE/Blob movie with unrelated media.
 
         // A captured live HLS playlist may have no EXTINF duration. This is safer than choosing
         // an unrelated MP4 advertisement from the same web view.

@@ -14,6 +14,7 @@ final class BrowserViewController: UIViewController {
     private var tabs: [BrowserTab] = []
     private var activeTabID: UUID?
     private var trustedGestureTime: [ObjectIdentifier: TimeInterval] = [:]
+    private var trustedGestureInPlayerTime: [ObjectIdentifier: TimeInterval] = [:]
     private var scriptProxies: [WeakScriptMessageHandler] = []
     private var remoteCommandsInstalled = false
     private var isEditingAddress = false
@@ -723,11 +724,23 @@ final class BrowserViewController: UIViewController {
               let body = message.body as? [String: Any],
               body["trusted"] as? Bool == true,
               let webView = message.webView else { return }
-        trustedGestureTime[ObjectIdentifier(webView)] = ProcessInfo.processInfo.systemUptime
+        let identifier = ObjectIdentifier(webView)
+        let now = ProcessInfo.processInfo.systemUptime
+        trustedGestureTime[identifier] = now
+        if body["inVideoPlayer"] as? Bool == true {
+            trustedGestureInPlayerTime[identifier] = now
+        } else {
+            trustedGestureInPlayerTime[identifier] = nil
+        }
     }
 
     private func hasRecentTrustedGesture(in webView: WKWebView) -> Bool {
         guard let last = trustedGestureTime[ObjectIdentifier(webView)] else { return false }
+        return ProcessInfo.processInfo.systemUptime - last <= 1.0
+    }
+
+    private func hasRecentTrustedPlayerGesture(in webView: WKWebView) -> Bool {
+        guard let last = trustedGestureInPlayerTime[ObjectIdentifier(webView)] else { return false }
         return ProcessInfo.processInfo.systemUptime - last <= 1.0
     }
 
@@ -1151,6 +1164,27 @@ extension BrowserViewController: WKNavigationDelegate {
             decisionHandler(.cancel)
             return
         }
+
+        if hasRecentTrustedPlayerGesture(in: webView),
+           navigationAction.targetFrame?.isMainFrame == true,
+           ["linkActivated", "other"].contains(String(describing: navigationAction.navigationType)) {
+            let destinationHost = target.host?.lowercased() ?? ""
+            let sourceHost = navigationAction.sourceFrame.securityOrigin.host.lowercased()
+            let pageHost = webView.url?.host?.lowercased() ?? ""
+            let allowedHosts = Set([sourceHost, pageHost].filter { !$0.isEmpty })
+            if !destinationHost.isEmpty && !allowedHosts.contains(destinationHost) {
+                AirPlayDiagnostics.shared.record(event: "popup.player_navigation_blocked", fields: [
+                    "page": pageHost.isEmpty ? "unknown" : pageHost,
+                    "source": sourceHost.isEmpty ? "unknown" : sourceHost,
+                    "destination": destinationHost,
+                    "navigationType": String(describing: navigationAction.navigationType)
+                ])
+                showNotice("Đã chặn chuyển trang quảng cáo từ trình phát")
+                decisionHandler(.cancel)
+                return
+            }
+        }
+
         if ["http", "https", "about", "data", "blob"].contains(scheme) {
             decisionHandler(navigationAction.shouldPerformDownload ? .download : .allow)
             return
@@ -1226,6 +1260,7 @@ extension BrowserViewController: WKUIDelegate {
         let topLevelHost = webView.url?.host?.lowercased() ?? navigationAction.sourceFrame.securityOrigin.host.lowercased()
         let blockedBySite = popupBlockingEnabled(for: topLevelHost.isEmpty ? "unknown" : topLevelHost)
         let trustedGesture = hasRecentTrustedGesture(in: webView)
+        let tappedVideoPlayer = hasRecentTrustedPlayerGesture(in: webView)
 
         // There is no public WKNavigationAction.isUserInitiated API. Use trusted DOM input events
         // observed by a document-start script, with a short native monotonic-clock expiry.
@@ -1234,10 +1269,25 @@ extension BrowserViewController: WKUIDelegate {
             return nil
         }
 
-        // A tapped ordinary link to target=_blank remains usable like Safari. Script-created
-        // windows are blocked by default and can be allowed for this site in the site menu.
+        // A trusted tap on a player surface is not enough to authorize a new window:
+        // video ad overlays commonly wrap their click-through as a real anchor.
+        if tappedVideoPlayer {
+            AirPlayDiagnostics.shared.record(event: "popup.player_clickthrough_blocked", fields: [
+                "host": topLevelHost,
+                "destination": navigationAction.request.url?.host ?? "unknown",
+                "navigationType": String(describing: navigationAction.navigationType)
+            ])
+            showNotice("Đã chặn cửa sổ quảng cáo bật lên từ trình phát")
+            return nil
+        }
+
+        // Ordinary target=_blank links outside a player remain usable when site popups are enabled.
         let directUserLink = navigationAction.navigationType == .linkActivated
         if blockedBySite && !directUserLink {
+            AirPlayDiagnostics.shared.record(event: "popup.automatic_window_blocked", fields: [
+                "host": topLevelHost,
+                "destination": navigationAction.request.url?.host ?? "unknown"
+            ])
             showNotice("Đã chặn cửa sổ bật lên từ trang này")
             return nil
         }
