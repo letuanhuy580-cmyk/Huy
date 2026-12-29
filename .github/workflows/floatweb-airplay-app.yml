@@ -63,6 +63,17 @@ jobs:
           test -s "$APP_ROOT/Sources/FloatWebApp/BrowserViewController.swift"
           test -s "$APP_ROOT/Sources/FloatWebApp/VideoAirPlayScript.swift"
 
+      - name: Capture authoritative diagnostics source for patcher debugging
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatWeb-authoritative-diagnostics-source
+          path: |
+            ${{ runner.temp }}/FloatWeb-fix-ui/Sources/FloatWebApp/AirPlayDiagnostics.swift
+            ${{ runner.temp }}/FloatWeb-fix-ui/Sources/FloatWebApp/AirPlayDiagnosticsTestViewController.swift
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Respect page remote playback policy
         shell: bash
         run: |
