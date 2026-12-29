@@ -29,7 +29,7 @@ enum StreamSnifferScript {
   const isPlaylistText = text =>
     typeof text === "string" && text.slice(0, 64).trimStart().startsWith("#EXTM3U");
   const isDASHManifestText = text =>
-    typeof text === "string" && /<MPD(?:\\s|>)/i.test(text.slice(0, 2048));
+    typeof text === "string" && /<MPD(?:\s|>)/i.test(text.slice(0, 2048));
 
   const reportDASH = address => {
     const url = absolute(address);
@@ -131,8 +131,8 @@ enum StreamSnifferScript {
               const url = response.url || absolute(input && input.url ? input.url : input);
               const type = (response.headers.get("content-type") || "").toLowerCase();
               const length = Number(response.headers.get("content-length") || 0);
-              const isHLS = type.indexOf("mpegurl") >= 0 || /\\.m3u8($|[?#])/i.test(url);
-              const isDASH = type.indexOf("dash+xml") >= 0 || /\\.mpd($|[?#])/i.test(url);
+              const isHLS = type.indexOf("mpegurl") >= 0 || /\.m3u8($|[?#])/i.test(url);
+              const isDASH = type.indexOf("dash+xml") >= 0 || /\.mpd($|[?#])/i.test(url);
               const likelyText = length > 0 && length < 300000 &&
                 (!type || type.indexOf("text/") === 0 || type.indexOf("octet-stream") >= 0);
               if (isHLS || isDASH || likelyText) {
@@ -168,8 +168,8 @@ enum StreamSnifferScript {
   try {
     new PerformanceObserver(list => {
       list.getEntries().forEach(entry => {
-        if (/\\.m3u8($|[?#])/i.test(entry.name)) reportAddress("url", entry.name);
-        else if (/\\.mpd($|[?#])/i.test(entry.name)) reportDASH(entry.name);
+        if (/\.m3u8($|[?#])/i.test(entry.name)) reportAddress("url", entry.name);
+        else if (/\.mpd($|[?#])/i.test(entry.name)) reportDASH(entry.name);
       });
     }).observe({ type: "resource", buffered: true });
   } catch (_) {}
