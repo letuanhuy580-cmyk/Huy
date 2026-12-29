@@ -412,20 +412,32 @@ final class CastViewController: UIViewController {
 
     private func activateCastAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo, options: [])
-        } catch {
-            try? session.setCategory(.playback, mode: .moviePlayback, options: [])
-        }
+        // Use the default route-sharing policy with mixing. AVRoutePickerView changes the
+        // selected video route when the user chooses a TV; do not force longFormVideo before
+        // selection, which can interrupt the WebView's still-playing fallback.
+        try? session.setCategory(
+            .playback,
+            mode: .moviePlayback,
+            options: [.mixWithOthers, .allowAirPlay]
+        )
         try? session.setActive(true)
         AirPlayDiagnostics.shared.logSessionSnapshot(reason: "cast_opened")
     }
 
-    /// Back to the browser's own setting, the same one AppDelegate applies at launch.
+    /// Restore the browser's playback/mixing behavior after the cast screen closes.
     private func restoreBrowserAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? session.setCategory(
+            .playback,
+            mode: .moviePlayback,
+            options: [.mixWithOthers, .allowAirPlay]
+        )
         try? session.setActive(true)
+    }
+
+    /// Refresh the relay's manifest cache from the page while its live playlist advances.
+    func updateCapturedPlaylists(_ playlists: [String: String]) {
+        proxy?.updateCapturedPlaylists(playlists)
     }
 
     private func tearDown() {

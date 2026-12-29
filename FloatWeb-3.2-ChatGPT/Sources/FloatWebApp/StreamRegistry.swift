@@ -60,6 +60,7 @@ struct CapturedStream {
     var isDirectMedia = false
     var isDASHManifest = false
     var isMaster = false
+    var isUsablePlaylist = false
     var variants: [String] = []
     var duration = 0.0
     var isLive = false
@@ -133,6 +134,7 @@ final class StreamRegistry {
             let info = Self.analyse(text, base: base)
             entry.text = text
             entry.isMaster = info.isMaster
+            entry.isUsablePlaylist = info.isUsable
             entry.variants = info.variants
             entry.duration = info.duration
             entry.isLive = info.isLive
@@ -214,7 +216,11 @@ final class StreamRegistry {
         }
 
         let eligible = all.filter { !$0.isDASHManifest }
-        let playlists = eligible.filter { !$0.isDirectMedia }
+        // An address-only HLS candidate may still work when fetched natively. A captured
+        // manifest, however, must contain a variant, EXTINF segment, or LL-HLS PART URI.
+        let playlists = eligible.filter {
+            !$0.isDirectMedia && ($0.text == nil || $0.isUsablePlaylist)
+        }
         let masters = playlists.filter { $0.isMaster }
         let mediaPlaylists = playlists.filter { !$0.isMaster && $0.duration > 0 }
         let directMedia = eligible.filter { $0.isDirectMedia && $0.duration > 0 }
@@ -240,7 +246,7 @@ final class StreamRegistry {
 
         // A captured live HLS playlist may have no EXTINF duration. This is safer than choosing
         // an unrelated MP4 advertisement from the same web view.
-        if let capturedPlaylist = playlists.first(where: { $0.text != nil }) {
+        if let capturedPlaylist = playlists.first(where: { $0.text != nil && $0.isUsablePlaylist }) {
             return capturedPlaylist
         }
         if let hlsAddress = playlists.first(where: {
@@ -276,18 +282,23 @@ final class StreamRegistry {
             "page": entry.pageURL?.host ?? "unknown",
             "seconds": String(format: "%.1f", entry.duration),
             "live": String(entry.isLive),
+            "hlsUsable": String(entry.isUsablePlaylist),
             "fairPlay": String(entry.hasFairPlay)
         ]
         DispatchQueue.main.async { AirPlayDiagnostics.shared.record(event: "cast.stream_captured", fields: fields) }
     }
 
     static func analyse(_ text: String, base: URL)
-        -> (isMaster: Bool, variants: [String], duration: Double, isLive: Bool, hasFairPlay: Bool) {
+        -> (isMaster: Bool, variants: [String], duration: Double, isLive: Bool,
+            hasFairPlay: Bool, isUsable: Bool) {
         var variants: [String] = []
         var duration = 0.0
         var partialSegmentDuration = 0.0
         var isMaster = false
         var expectsVariant = false
+        var hasPlainSegmentURI = false
+        var hasExtInf = false
+        var hasPartURI = false
         var ended = false
         var hasFairPlay = false
         for rawLine in text.split(whereSeparator: \.isNewline) {
@@ -298,24 +309,31 @@ final class StreamRegistry {
                     expectsVariant = true
                 }
                 if line.hasPrefix("#EXTINF:") {
+                    hasExtInf = true
                     duration += Double(line.dropFirst(8).prefix(while: { $0 != "," })) ?? 0
                 }
-                if line.hasPrefix("#EXT-X-PART:"),
-                   let durationRange = line.range(of: "DURATION=") {
-                    let value = line[durationRange.upperBound...].prefix(while: { $0 != "," })
-                    partialSegmentDuration += Double(value) ?? 0
+                if line.hasPrefix("#EXT-X-PART:") {
+                    hasPartURI = hasPartURI || line.contains("URI=\\\"")
+                    if let durationRange = line.range(of: "DURATION=") {
+                        let value = line[durationRange.upperBound...].prefix(while: { $0 != "," })
+                        partialSegmentDuration += Double(value) ?? 0
+                    }
                 }
                 if line.hasPrefix("#EXT-X-ENDLIST") || line.uppercased().hasPrefix("#EXT-X-PLAYLIST-TYPE:VOD") {
                     ended = true
                 }
                 if line.contains("skd://") { hasFairPlay = true }
-            } else if expectsVariant && !line.isEmpty {
-                expectsVariant = false
-                if let url = resolve(line, against: base) { variants.append(url.absoluteString) }
+            } else if !line.isEmpty {
+                hasPlainSegmentURI = true
+                if expectsVariant {
+                    expectsVariant = false
+                    if let url = resolve(line, against: base) { variants.append(url.absoluteString) }
+                }
             }
         }
         let measuredDuration = duration > 0 ? duration : partialSegmentDuration
-        return (isMaster, variants, measuredDuration, !isMaster && !ended, hasFairPlay)
+        let usable = isMaster ? !variants.isEmpty : ((hasExtInf && hasPlainSegmentURI) || hasPartURI)
+        return (isMaster, variants, measuredDuration, !isMaster && !ended, hasFairPlay, usable)
     }
 
     static func resolve(_ value: String, against base: URL) -> URL? {

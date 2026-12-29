@@ -45,8 +45,9 @@ enum StreamSnifferScript {
     if (!url || !isPlaylistText(text) || text.length > maxText) return;
     const previous = playlists.get(url);
     const now = Date.now();
-    // Live playlists reload every few seconds; one update in ten seconds is enough.
-    if (previous && (previous.text === text || now - previous.time < 10000)) return;
+    // Keep live/LL-HLS snapshots current while a cast session is open.
+    // Identical responses are still deduplicated; changed manifests may pass once per second.
+    if (previous && (previous.text === text || now - previous.time < 1000)) return;
     playlists.set(url, { text, time: now });
     if (playlists.size > 60) playlists.delete(playlists.keys().next().value);
     post({ type: "playlist", url, text });

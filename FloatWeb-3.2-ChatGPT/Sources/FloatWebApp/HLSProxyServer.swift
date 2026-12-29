@@ -17,7 +17,7 @@ final class HLSProxyServer {
     }
 
     private let context: StreamRequestContext
-    private let capturedPlaylists: [String: String]
+    private var capturedPlaylists: [String: String]
     private let queue = DispatchQueue(label: "com.huy.floatweb.hls-proxy")
     private let session: URLSession
     private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -43,6 +43,15 @@ final class HLSProxyServer {
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
         session = URLSession(configuration: configuration)
+    }
+
+    /// Called as the page refreshes its live HLS manifests while the cast screen is open.
+    func updateCapturedPlaylists(_ updates: [String: String]) {
+        queue.async {
+            for (address, text) in updates where text.utf8.count <= 4_000_000 {
+                self.capturedPlaylists[address] = text
+            }
+        }
     }
 
     // MARK: - Lifecycle
@@ -267,15 +276,21 @@ final class HLSProxyServer {
     // MARK: - Playlists
 
     private func servePlaylist(_ resource: Resource, on connection: NWConnection, headOnly: Bool) {
+        let capturedText = resource.url.flatMap { capturedPlaylists[$0.absoluteString] } ?? resource.text
         guard let url = resource.url, url.scheme?.lowercased().hasPrefix("http") == true else {
-            if let text = resource.text {
+            if let text = capturedText, Self.isPlayablePlaylist(text) {
                 sendPlaylist(text, base: resource.base, on: connection, headOnly: headOnly)
             } else {
-                reply(connection, status: 404)
+                note("cast.proxy_playlist_invalid", [
+                    "host": resource.base.host ?? "unknown",
+                    "reason": "no_usable_captured_manifest"
+                ])
+                reply(connection, status: 502)
             }
             return
         }
-        if refusedPlaylistURLs.contains(url.absoluteString), let text = resource.text {
+        if refusedPlaylistURLs.contains(url.absoluteString), let text = capturedText,
+           Self.isPlayablePlaylist(text) {
             note("cast.proxy_playlist_cached_fallback", [
                 "host": url.host ?? "unknown",
                 "reason": "upstream_401_403"
@@ -287,9 +302,17 @@ final class HLSProxyServer {
             guard let self else { return }
             let status = response?.statusCode ?? 0
             if let data, (200..<300).contains(status), Self.isPlaylist(data) {
-                self.sendPlaylist(String(decoding: data, as: UTF8.self), base: response?.url ?? url,
-                                  on: connection, headOnly: headOnly)
-                return
+                let text = String(decoding: data, as: UTF8.self)
+                if Self.isPlayablePlaylist(text) {
+                    self.capturedPlaylists[url.absoluteString] = text
+                    self.sendPlaylist(text, base: response?.url ?? url,
+                                      on: connection, headOnly: headOnly)
+                    return
+                }
+                self.note("cast.proxy_playlist_invalid", [
+                    "host": url.host ?? "unknown",
+                    "reason": "upstream_manifest_has_no_media_references"
+                ])
             }
             if status == 401 || status == 403 {
                 self.refusedPlaylistURLs.insert(url.absoluteString)
@@ -298,12 +321,16 @@ final class HLSProxyServer {
                 "host": url.host ?? "unknown",
                 "status": String(status),
                 "error": error?.localizedDescription ?? "none",
-                "usedCapturedCopy": String(resource.text != nil),
+                "usedCapturedCopy": String(capturedText != nil),
                 "futureFetchSuppressed": String(status == 401 || status == 403)
             ])
-            if let text = resource.text {
+            if let text = capturedText, Self.isPlayablePlaylist(text) {
                 self.sendPlaylist(text, base: resource.base, on: connection, headOnly: headOnly)
             } else {
+                self.note("cast.proxy_playlist_invalid", [
+                    "host": url.host ?? "unknown",
+                    "reason": "no_usable_fallback_manifest"
+                ])
                 self.reply(connection, status: 502)
             }
         }
@@ -343,9 +370,18 @@ final class HLSProxyServer {
             let value = line[range.upperBound...].prefix(while: { $0 != "," })
             return Double(value)
         }
+        let extInfCount = lines.filter { $0.hasPrefix("#EXTINF:") }.count
+        let tagNames = Array(Set(lines.filter { $0.hasPrefix("#") }
+            .map { String($0.prefix(while: { $0 != ":" })) })).sorted().prefix(12)
+        let longestLineBytes = lines.map { $0.utf8.count }.max() ?? 0
         return [
             "lineCount": String(lines.count),
             "segmentCount": String(segments.count),
+            "extInfCount": String(extInfCount),
+            "hasTargetDuration": String(lines.contains(where: { $0.hasPrefix("#EXT-X-TARGETDURATION:") })),
+            "hasPartURI": String(parts.contains(where: { $0.contains("URI=\\\"") })),
+            "longestLineBytes": String(longestLineBytes),
+            "tagSummary": tagNames.joined(separator: ","),
             "partCount": String(parts.count),
             "hlsVersion": lines.first(where: { $0.hasPrefix("#EXT-X-VERSION:") })?
                 .replacingOccurrences(of: "#EXT-X-VERSION:", with: "") ?? "unspecified",
@@ -357,6 +393,21 @@ final class HLSProxyServer {
             "hasEndList": String(lines.contains("#EXT-X-ENDLIST")),
             "isMaster": String(lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") }))
         ]
+    }
+
+    private static func isPlayablePlaylist(_ text: String) -> Bool {
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard lines.first(where: { !$0.isEmpty }) == "#EXTM3U" else { return false }
+        let hasVariant = lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") })
+            && lines.contains(where: { !$0.hasPrefix("#") })
+        let hasMediaSegments = lines.contains(where: { $0.hasPrefix("#EXTINF:") })
+            && lines.contains(where: { !$0.hasPrefix("#") })
+        let hasLowLatencyParts = lines.contains(where: {
+            $0.hasPrefix("#EXT-X-PART:") && $0.contains("URI=\\\"")
+        })
+        return hasVariant || hasMediaSegments || hasLowLatencyParts
     }
 
     private static func isPlaylist(_ data: Data) -> Bool {

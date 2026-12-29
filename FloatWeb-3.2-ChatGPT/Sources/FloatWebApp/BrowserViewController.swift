@@ -757,6 +757,11 @@ final class BrowserViewController: UIViewController {
         let frameURL = message.frameInfo.request.url
         guard type == "cast" else {
             streamRegistry.add(body, type: type, from: webView, frameURL: frameURL)
+            if type == "playlist", let castController {
+                castController.updateCapturedPlaylists(
+                    streamRegistry.playlistTexts(for: webView, pageURL: frameURL)
+                )
+            }
             return
         }
         // The page can post messages by itself, so the cast screen only opens right after a real tap.
