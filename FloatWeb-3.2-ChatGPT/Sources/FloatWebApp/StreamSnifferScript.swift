@@ -28,6 +28,17 @@ enum StreamSnifferScript {
 
   const isPlaylistText = text =>
     typeof text === "string" && text.slice(0, 64).trimStart().startsWith("#EXTM3U");
+  const isDASHManifestText = text =>
+    typeof text === "string" && /<MPD(?:\\s|>)/i.test(text.slice(0, 2048));
+
+  const reportDASH = address => {
+    const url = absolute(address);
+    if (!url || !/^https?:/i.test(url) || addresses.has("dash" + url)) return;
+    if (addresses.size > 200) addresses.clear();
+    addresses.add("dash" + url);
+    post({ type: "dash", url });
+  };
+
 
   const reportPlaylist = (address, text) => {
     const url = absolute(address);
@@ -71,15 +82,24 @@ enum StreamSnifferScript {
       const url = this.responseURL || this.__floatWebRequestURL;
       const kind = this.responseType;
       if (kind === "" || kind === "text") {
-        if (isPlaylistText(this.responseText)) reportPlaylist(url, this.responseText);
+        const text = this.responseText;
+        if (isPlaylistText(text)) reportPlaylist(url, text);
+        else if (isDASHManifestText(text)) reportDASH(url);
       } else if (kind === "arraybuffer") {
         const buffer = this.response;
-        if (buffer && buffer.byteLength <= maxText && startsLikePlaylist(buffer)) {
-          reportPlaylist(url, new TextDecoder("utf-8").decode(buffer));
+        if (buffer && buffer.byteLength <= maxText) {
+          const text = new TextDecoder("utf-8").decode(buffer);
+          if (isPlaylistText(text)) reportPlaylist(url, text);
+          else if (isDASHManifestText(text)) reportDASH(url);
         }
       } else if (kind === "blob") {
         const blob = this.response;
-        if (blob && blob.size <= maxText) inspectBlob(url, blob);
+        if (blob && blob.size <= maxText) {
+          blob.slice(0, 2048).text().then(head => {
+            if (isDASHManifestText(head)) reportDASH(url);
+            else inspectBlob(url, blob);
+          }, () => {});
+        }
       }
     } catch (_) {}
   };
@@ -111,10 +131,16 @@ enum StreamSnifferScript {
               const url = response.url || absolute(input && input.url ? input.url : input);
               const type = (response.headers.get("content-type") || "").toLowerCase();
               const length = Number(response.headers.get("content-length") || 0);
-              const likely = type.indexOf("mpegurl") >= 0 || /\.m3u8($|[?#])/i.test(url) ||
-                (length > 0 && length < 300000 &&
-                  (!type || type.indexOf("text/") === 0 || type.indexOf("octet-stream") >= 0));
-              if (likely) response.clone().text().then(text => reportPlaylist(url, text), () => {});
+              const isHLS = type.indexOf("mpegurl") >= 0 || /\\.m3u8($|[?#])/i.test(url);
+              const isDASH = type.indexOf("dash+xml") >= 0 || /\\.mpd($|[?#])/i.test(url);
+              const likelyText = length > 0 && length < 300000 &&
+                (!type || type.indexOf("text/") === 0 || type.indexOf("octet-stream") >= 0);
+              if (isHLS || isDASH || likelyText) {
+                response.clone().text().then(text => {
+                  if (isPlaylistText(text)) reportPlaylist(url, text);
+                  else if (isDASH || isDASHManifestText(text)) reportDASH(url);
+                }, () => {});
+              }
             } catch (_) {}
           }, () => {});
         } catch (_) {}
@@ -142,10 +168,57 @@ enum StreamSnifferScript {
   try {
     new PerformanceObserver(list => {
       list.getEntries().forEach(entry => {
-        if (/\.m3u8($|[?#])/i.test(entry.name)) reportAddress("url", entry.name);
+        if (/\\.m3u8($|[?#])/i.test(entry.name)) reportAddress("url", entry.name);
+        else if (/\\.mpd($|[?#])/i.test(entry.name)) reportDASH(entry.name);
       });
     }).observe({ type: "resource", buffered: true });
   } catch (_) {}
+
+  // Observe MSE buffer formats and first append sizes for diagnostics only.
+  // Media bytes are not copied, persisted, or changed by this observer.
+  const reportedSourceBuffers = new WeakSet();
+  const sourceBufferTypes = new WeakMap();
+  const traceMediaSource = Constructor => {
+    try {
+      if (!Constructor || !Constructor.prototype) return;
+      const prototype = Constructor.prototype;
+      if (prototype.__floatWebMSETraceInstalled) return;
+      const originalAdd = prototype.addSourceBuffer;
+      if (typeof originalAdd !== "function") return;
+      prototype.addSourceBuffer = function (mimeType) {
+        const buffer = originalAdd.apply(this, arguments);
+        const mime = String(mimeType || "");
+        sourceBufferTypes.set(buffer, mime);
+        try {
+          post({ type: "mse", kind: "source_buffer", mime });
+          const bufferPrototype = Object.getPrototypeOf(buffer);
+          if (bufferPrototype && !bufferPrototype.__floatWebMSEAppendTraceInstalled &&
+              typeof bufferPrototype.appendBuffer === "function") {
+            const originalAppend = bufferPrototype.appendBuffer;
+            bufferPrototype.appendBuffer = function (data) {
+              if (!reportedSourceBuffers.has(this)) {
+                reportedSourceBuffers.add(this);
+                let bytes = 0;
+                try { bytes = data && Number(data.byteLength || data.size) || 0; } catch (_) {}
+                post({
+                  type: "mse",
+                  kind: "first_append",
+                  mime: sourceBufferTypes.get(this) || "",
+                  bytes
+                });
+              }
+              return originalAppend.apply(this, arguments);
+            };
+            bufferPrototype.__floatWebMSEAppendTraceInstalled = true;
+          }
+        } catch (_) {}
+        return buffer;
+      };
+      prototype.__floatWebMSETraceInstalled = true;
+    } catch (_) {}
+  };
+  traceMediaSource(window.MediaSource);
+  traceMediaSource(window.ManagedMediaSource);
 
   document.addEventListener("loadedmetadata", event => {
     try {
