@@ -310,11 +310,53 @@ final class HLSProxyServer {
     }
 
     private func sendPlaylist(_ text: String, base: URL, on connection: NWConnection, headOnly: Bool) {
-        let body = Data(rewrite(text, base: base).utf8)
+        // A UTF-8 BOM or leading blank line can make CoreMedia reject an otherwise valid
+        // manifest. Remove only presentation-level prefix noise; keep HLS tags and URIs intact.
+        let withoutBOM = text.replacingOccurrences(of: "\u{FEFF}", with: "")
+        let normalized = withoutBOM.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rewritten = rewrite(normalized, base: base)
+        let body = Data(rewritten.utf8)
+        var fields = Self.playlistShape(normalized)
+        fields["inputBytes"] = String(text.utf8.count)
+        fields["outputBytes"] = String(body.count)
+        fields["bomRemoved"] = String(text.contains("\u{FEFF}"))
+        fields["host"] = base.host ?? "unknown"
+        note("cast.proxy_playlist_served", fields)
         reply(connection, status: 200, headers: [
             "Content-Type": "application/vnd.apple.mpegurl",
             "Cache-Control": "no-cache"
         ], body: body, headOnly: headOnly)
+    }
+
+    private static func playlistShape(_ text: String) -> [String: String] {
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let parts = lines.filter { $0.hasPrefix("#EXT-X-PART:") }
+        let segments = lines.filter { !$0.hasPrefix("#") }
+        let partTargetLine = lines.first { $0.hasPrefix("#EXT-X-PART-INF:") } ?? ""
+        let partTarget = partTargetLine
+            .components(separatedBy: "PART-TARGET=").dropFirst().first?
+            .prefix(while: { $0 != "," }) ?? ""
+        let partDurations = parts.compactMap { line -> Double? in
+            guard let range = line.range(of: "DURATION=") else { return nil }
+            let value = line[range.upperBound...].prefix(while: { $0 != "," })
+            return Double(value)
+        }
+        return [
+            "lineCount": String(lines.count),
+            "segmentCount": String(segments.count),
+            "partCount": String(parts.count),
+            "hlsVersion": lines.first(where: { $0.hasPrefix("#EXT-X-VERSION:") })?
+                .replacingOccurrences(of: "#EXT-X-VERSION:", with: "") ?? "unspecified",
+            "partTarget": String(partTarget),
+            "maxPartDuration": partDurations.max().map { String(format: "%.3f", $0) } ?? "none",
+            "hasDeltaSkip": String(lines.contains(where: { $0.hasPrefix("#EXT-X-SKIP:") })),
+            "hasInitMap": String(lines.contains(where: { $0.hasPrefix("#EXT-X-MAP:") })),
+            "hasPreloadHint": String(lines.contains(where: { $0.hasPrefix("#EXT-X-PRELOAD-HINT:") })),
+            "hasEndList": String(lines.contains("#EXT-X-ENDLIST")),
+            "isMaster": String(lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") }))
+        ]
     }
 
     private static func isPlaylist(_ data: Data) -> Bool {
