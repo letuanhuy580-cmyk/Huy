@@ -1,0 +1,286 @@
+import Foundation
+
+/// Per-video AirPlay button injected into every frame, acting only on a real tap.
+/// A video with its own address uses WebKit's AirPlay picker (the Build 62 path). A video fed by
+/// script (blob / MediaSource) has nothing the TV can load, so the app plays the stream natively.
+/// The page's video element is never modified.
+enum VideoAirPlayScript {
+    static let source = #"""
+(() => {
+  if (window.__floatWebGestureAirPlayInstalled) return;
+  window.__floatWebGestureAirPlayInstalled = true;
+  const command = "__floatweb_native_video_airplay_picker_20261226";
+
+  const report = (eventName, video, extra = {}) => {
+    try {
+      const source = video ? (video.currentSrc || video.src || "") : "";
+      let sourceHost = "";
+      try { sourceHost = source ? new URL(source, location.href).hostname : location.hostname; }
+      catch (_) { sourceHost = location.hostname; }
+      const rect = video ? video.getBoundingClientRect() : null;
+      const info = {
+        event: eventName,
+        pageHost: location.hostname,
+        sourceHost: sourceHost,
+        tag: video ? "video" : "document",
+        mediaID: video ? (video.dataset.floatwebAirPlayDiagId || "untracked") : null,
+        paused: video ? !!video.paused : null,
+        readyState: video ? video.readyState : null,
+        networkState: video ? video.networkState : null,
+        currentTime: video && Number.isFinite(video.currentTime) ? Math.round(video.currentTime * 10) / 10 : null,
+        videoWidth: video ? video.videoWidth : null,
+        videoHeight: video ? video.videoHeight : null,
+        wirelessTarget: video && typeof video.webkitCurrentPlaybackTargetIsWireless === "boolean"
+          ? video.webkitCurrentPlaybackTargetIsWireless : null,
+        targetAvailability: video && typeof video.webkitHasWirelessPlaybackTarget === "boolean"
+          ? video.webkitHasWirelessPlaybackTarget : "unknown",
+        wirelessVideoPlaybackDisabled: video && typeof video.webkitWirelessVideoPlaybackDisabled === "boolean" ? video.webkitWirelessVideoPlaybackDisabled : "unknown",
+        disableRemotePlayback: video ? !!video.disableRemotePlayback : "unknown",
+        airplayAttribute: video ? (video.getAttribute("x-webkit-airplay") || video.getAttribute("airplay") || "unset") : "none",
+        controlsList: video && video.controlsList ? Array.from(video.controlsList).join(",") : "",
+        currentSrcKind: (() => { const value = video ? (video.currentSrc || video.src || "") : ""; if (!value) return "empty"; try { return new URL(value, location.href).protocol.replace(":", ""); } catch (_) { return "unparseable"; } })(),
+        playbackPickerAvailable: video ? typeof video.webkitShowPlaybackTargetPicker === "function" : false,
+        isVisible: rect ? (rect.width > 0 && rect.height > 0) : null,
+        inViewport: rect ? (rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth) : null
+      };
+      Object.keys(extra).forEach(key => { info[key] = String(extra[key]); });
+      window.webkit.messageHandlers.floatwebAirPlayDiagnostics.postMessage(info);
+    } catch (_) {}
+  };
+
+  const chooseVideo = () => {
+    const candidates = Array.from(document.querySelectorAll("video")).filter(video => !video.ended);
+    const score = video => {
+      const rect = video.getBoundingClientRect();
+      const css = getComputedStyle(video);
+      const visible = rect.width > 0 && rect.height > 0 &&
+        css.display !== "none" && css.visibility !== "hidden" &&
+        Number(css.opacity || 1) > 0;
+      const inViewport = rect.bottom > 0 && rect.right > 0 &&
+        rect.top < innerHeight && rect.left < innerWidth;
+      return (!video.paused ? 1e12 : 0) +
+        (video.readyState >= 2 ? 1e9 : 0) +
+        (visible ? 1e6 : 0) +
+        (inViewport ? 1e5 : 0) +
+        Math.min(rect.width * rect.height, 1e5);
+    };
+    return candidates.sort((a, b) => score(b) - score(a))[0] || null;
+  };
+
+  const prepareRemotePlaybackForUser = video => {
+    if (!video) return { allowed: false, reason: "no_video", removed: false };
+    const legacyAirPlayDenied =
+      video.hasAttribute("x-webkit-wirelessvideoplaybackdisabled") ||
+      (video.getAttribute("x-webkit-airplay") || "").toLowerCase() === "deny" ||
+      (video.getAttribute("airplay") || "").toLowerCase() === "deny";
+    if (legacyAirPlayDenied) {
+      return { allowed: false, reason: "explicit_legacy_airplay_denial", removed: false };
+    }
+
+    // Respect the page's explicit policy; never remove the attribute or override its property.
+    const pageDisabled =
+      video.hasAttribute("disableRemotePlayback") ||
+      video.disableRemotePlayback === true ||
+      video.webkitWirelessVideoPlaybackDisabled === true;
+    return {
+      allowed: !pageDisabled,
+      reason: pageDisabled ? "remote_playback_disabled_by_page" : "page_allows_remote_playback",
+      removed: false
+    };
+  };
+
+  const requestNativeCast = (video, source) => {
+    report("page.video_airplay.native_cast_requested", video);
+    try {
+      window.webkit.messageHandlers.floatwebStream.postMessage({
+        type: "cast",
+        url: /^https?:/i.test(source) ? source : "",
+        duration: Number.isFinite(video.duration) ? video.duration : 0,
+        currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+        page: location.href,
+        ua: navigator.userAgent
+      });
+    } catch (_) {}
+  };
+
+  const host = document.createElement("div");
+  host.id = "floatweb-video-airplay-control";
+  host.style.cssText = "position:fixed;z-index:2147483647;display:none;pointer-events:auto;width:104px;height:46px;touch-action:manipulation;";
+  const shadow = host.attachShadow({ mode: "closed" });
+  const style = document.createElement("style");
+  style.textContent = "button{all:initial;box-sizing:border-box;pointer-events:auto;display:flex;align-items:center;gap:7px;min-height:42px;padding:0 13px;border-radius:22px;color:white;background:rgba(18,24,38,.92);border:1px solid rgba(255,255,255,.42);box-shadow:0 3px 14px rgba(0,0,0,.42);font:600 13px -apple-system,BlinkMacSystemFont,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent;touch-action:manipulation}button:active{transform:scale(.96);background:rgba(35,89,170,.96)}button svg{width:17px;height:17px;flex:none}button.pulse{outline:3px solid rgba(82,170,255,.95);outline-offset:3px}";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.setAttribute("aria-label", "Chọn AirPlay cho video");
+  button.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v11h-4"/><path d="M8 20l4-4 4 4"/><path d="M7 15.5a5 5 0 0 1 10 0"/></svg><span>AirPlay</span>';
+  shadow.append(style, button);
+
+  const positionControl = () => {
+    const video = chooseVideo();
+    if (!video || typeof video.webkitShowPlaybackTargetPicker !== "function") {
+      host.style.display = "none";
+      return null;
+    }
+    const rect = video.getBoundingClientRect();
+    const css = getComputedStyle(video);
+    const visible = rect.width >= 120 && rect.height >= 80 &&
+      css.display !== "none" && css.visibility !== "hidden" &&
+      Number(css.opacity || 1) > 0 &&
+      rect.bottom > 0 && rect.right > 0 &&
+      rect.top < innerHeight && rect.left < innerWidth;
+    if (!visible) {
+      host.style.display = "none";
+      return video;
+    }
+    const width = 104, height = 46;
+    const left = Math.max(6, Math.min(innerWidth - width - 6, rect.right - width - 9));
+    const top = Math.max(6, Math.min(innerHeight - height - 6, rect.top + 9));
+    host.style.left = String(left) + "px";
+    host.style.top = String(top) + "px";
+    host.style.display = "block";
+    return video;
+  };
+
+  const mount = () => {
+    if (!document.documentElement) {
+      requestAnimationFrame(mount);
+      return;
+    }
+    document.documentElement.appendChild(host);
+    positionControl();
+    const scan = root => {
+      if (!root) return;
+      const videos = [];
+      if (root instanceof HTMLVideoElement) videos.push(root);
+      if (root.querySelectorAll) videos.push(...root.querySelectorAll("video"));
+      videos.forEach(video => {
+        if (video.dataset.floatwebAirPlayControlObserved === "1") return;
+        video.dataset.floatwebAirPlayControlObserved = "1";
+        ["loadedmetadata", "loadeddata", "play", "playing", "pause", "ended",
+         "webkitcurrentplaybacktargetiswirelesschanged",
+         "webkitplaybacktargetavailabilitychanged"].forEach(name => {
+          video.addEventListener(name, () => {
+            positionControl();
+            if (name === "webkitplaybacktargetavailabilitychanged") {
+              report("page.video_airplay.availability_changed", video);
+            }
+          }, { passive: true });
+        });
+      });
+      positionControl();
+    };
+    scan(document);
+    new MutationObserver(records => {
+      records.forEach(record => record.addedNodes.forEach(scan));
+      positionControl();
+    }).observe(document.documentElement, { childList: true, subtree: true });
+    document.addEventListener("scroll", positionControl, true);
+    document.addEventListener("fullscreenchange", positionControl, true);
+    window.addEventListener("resize", positionControl, { passive: true });
+    window.addEventListener("orientationchange", positionControl, { passive: true });
+    window.setInterval(positionControl, 500);
+  };
+
+  button.addEventListener("pointerdown", event => {
+    const video = positionControl() || chooseVideo();
+    report("page.video_airplay.control_pointerdown", video, {
+      trustedGesture: !!event.isTrusted,
+      pointerType: event.pointerType || "unknown"
+    });
+  }, { passive: true });
+  button.addEventListener("click", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    const video = positionControl() || chooseVideo();
+    const trusted = !!event.isTrusted;
+    const activation = navigator.userActivation
+      ? !!navigator.userActivation.isActive : "unavailable";
+    report("page.video_airplay.button_tapped", video, {
+      trustedGesture: trusted,
+      userActivation: activation
+    });
+    if (!video) {
+      report("page.video_airplay.no_video", null, {
+        trustedGesture: trusted, userActivation: activation
+      });
+      return;
+    }
+    if (!trusted || activation === false) {
+      report("page.video_airplay.gesture_not_trusted", video, {
+        trustedGesture: trusted, userActivation: activation
+      });
+      return;
+    }
+
+    const source = video.currentSrc || video.src || "";
+    const scriptFed = !!video.srcObject || /^blob:/i.test(source);
+    const remotePolicy = prepareRemotePlaybackForUser(video);
+    report("page.video_airplay.remote_policy_checked", video, {
+      remotePolicyAllowed: remotePolicy.allowed,
+      remotePolicyReason: remotePolicy.reason,
+      trustedGesture: trusted,
+      userActivation: activation
+    });
+    if (remotePolicy.reason === "explicit_legacy_airplay_denial") {
+      report("page.video_airplay.blocked_by_page_policy", video, {
+        reason: remotePolicy.reason
+      });
+      const label = button.querySelector("span");
+      if (label) label.textContent = "Trang chặn";
+      return;
+    }
+
+    // MediaSource players must set disableRemotePlayback to start at all on iPhone, so for them
+    // the flag is expected. Lifting it only tears the player down; hand the stream to the app.
+    if (scriptFed || !remotePolicy.allowed) {
+      requestNativeCast(video, source);
+      return;
+    }
+
+    if (video.readyState < 1 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      report("page.video_airplay.media_not_ready", video, {
+        trustedGesture: trusted, userActivation: activation
+      });
+      const label = button.querySelector("span");
+      if (label) label.textContent = "Đang tải";
+      return;
+    }
+
+    try {
+      // Keep this call synchronous inside the real page-button tap.
+      video.webkitShowPlaybackTargetPicker();
+      report("page.video_airplay.picker_invoked", video, {
+        trustedGesture: trusted, userActivation: activation
+      });
+    } catch (error) {
+      report("page.video_airplay.picker_error", video, {
+        errorName: error && error.name ? error.name : "unknown",
+        trustedGesture: trusted, userActivation: activation
+      });
+    }
+  }, true);
+
+  window.addEventListener("message", event => {
+    const data = event.data;
+    if (!data || data.type !== command || data.action !== "highlight") return;
+    if (event.source !== window && event.source !== window.parent) return;
+    const video = chooseVideo();
+    if (video) {
+      const rect = video.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > innerHeight) {
+        video.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      positionControl();
+      button.classList.add("pulse");
+      window.setTimeout(() => button.classList.remove("pulse"), 1800);
+      report("toolbar.video_airplay.highlight_requested", video);
+    }
+    document.querySelectorAll("iframe").forEach(frame => {
+      try { if (frame.contentWindow) frame.contentWindow.postMessage(data, "*"); } catch (_) {}
+    });
+  }, false);
+
+  mount();
+})();
+"""#
+}

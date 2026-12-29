@@ -1,0 +1,469 @@
+import Darwin
+import Foundation
+import Network
+
+/// Serves the page's HLS stream to the TV from the iPhone. The TV only talks to the phone, and the
+/// phone fetches from the video server the same way the page did (user agent, referrer, cookies, VPN).
+final class HLSProxyServer {
+    private enum Kind: String {
+        case playlist, segment, key, map
+    }
+
+    private struct Resource {
+        let url: URL?
+        let text: String?
+        let base: URL
+        let kind: Kind
+    }
+
+    private let context: StreamRequestContext
+    private let capturedPlaylists: [String: String]
+    private let queue = DispatchQueue(label: "com.huy.floatweb.hls-proxy")
+    private let session: URLSession
+    private let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+
+    // Everything below is only touched on `queue`.
+    private var listener: NWListener?
+    private var port: UInt16?
+    private var startCompletion: ((Result<UInt16, Error>) -> Void)?
+    private var isStopped = false
+    private var resources: [String: Resource] = [:]
+    private var names: [String: String] = [:]
+    private var lastNumber = 0
+    private var connections: [ObjectIdentifier: NWConnection] = [:]
+    private var hostsWithoutPageHeaders = Set<String>()
+    private var didLogSegment = false
+
+    init(context: StreamRequestContext, capturedPlaylists: [String: String]) {
+        self.context = context
+        self.capturedPlaylists = capturedPlaylists
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 20
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        session = URLSession(configuration: configuration)
+    }
+
+    // MARK: - Lifecycle
+
+    /// Calls back on the proxy queue.
+    func start(completion: @escaping (Result<UInt16, Error>) -> Void) {
+        queue.async {
+            if let port = self.port {
+                completion(.success(port))
+                return
+            }
+            do {
+                let parameters = NWParameters.tcp
+                parameters.allowLocalEndpointReuse = true
+                let listener = try NWListener(using: parameters, on: .any)
+                self.startCompletion = completion
+                listener.stateUpdateHandler = { [weak self] state in
+                    self?.listenerChanged(to: state)
+                }
+                listener.newConnectionHandler = { [weak self] connection in
+                    self?.accept(connection)
+                }
+                self.listener = listener
+                listener.start(queue: self.queue)
+            } catch {
+                completion(.failure(error))
+            }
+        }
+    }
+
+    func stop() {
+        queue.async {
+            self.isStopped = true
+            self.listener?.cancel()
+            self.listener = nil
+            self.port = nil
+            self.startCompletion = nil
+            self.connections.values.forEach { $0.cancel() }
+            self.connections.removeAll()
+            self.session.invalidateAndCancel()
+        }
+    }
+
+    private func listenerChanged(to state: NWListener.State) {
+        switch state {
+        case .ready:
+            guard let value = listener?.port?.rawValue else { return }
+            port = value
+            startCompletion?(.success(value))
+            startCompletion = nil
+        case .failed(let error):
+            note("cast.proxy_failed", ["error": error.localizedDescription])
+            startCompletion?(.failure(error))
+            startCompletion = nil
+        default:
+            break
+        }
+    }
+
+    /// Registers the first playlist and returns the address the player, and then the TV, opens.
+    /// Call from outside the proxy queue.
+    func entryURL(for stream: CastStream, host: String) -> URL? {
+        queue.sync { () -> URL? in
+            guard let port = self.port else { return nil }
+            let name = self.register(url: stream.url, text: stream.playlistText,
+                                     base: stream.baseURL, kind: .playlist)
+            return URL(string: "http://\(host):\(port)/\(self.token)/\(name)")
+        }
+    }
+
+    /// The Wi-Fi address the TV can reach. Nil when the phone is not on a local network.
+    static func localAddress() -> String? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return nil }
+        defer { freeifaddrs(list) }
+
+        var found: [String: String] = [:]
+        for pointer in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let interface = pointer.pointee
+            guard let address = interface.ifa_addr,
+                  address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            let flags = Int32(bitPattern: interface.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0 else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let capacity = socklen_t(host.count)
+            guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, capacity,
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            found[String(cString: interface.ifa_name)] = String(cString: host)
+        }
+        // en0 is Wi-Fi; bridge100 is the phone's own hotspot.
+        return found["en0"] ?? found["bridge100"] ?? found.first(where: { $0.key.hasPrefix("en") })?.value
+    }
+
+    /// The log lives on the main thread's side of the app.
+    private func note(_ event: String, _ fields: [String: String]) {
+        DispatchQueue.main.async { AirPlayDiagnostics.shared.record(event: event, fields: fields) }
+    }
+
+    // MARK: - Connections
+
+    private func accept(_ connection: NWConnection) {
+        connections[ObjectIdentifier(connection)] = connection
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let connection else { return }
+            switch state {
+            case .failed, .cancelled:
+                self?.connections[ObjectIdentifier(connection)] = nil
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        receive(connection, buffer: Data())
+    }
+
+    private func receive(_ connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                connection.cancel()
+                return
+            }
+            var collected = buffer
+            if let data { collected.append(data) }
+            if let end = collected.range(of: Data("\r\n\r\n".utf8)) {
+                self.handle(connection, head: collected.subdata(in: collected.startIndex..<end.lowerBound))
+            } else if isComplete || error != nil || collected.count > 32 * 1024 {
+                connection.cancel()
+            } else {
+                self.receive(connection, buffer: collected)
+            }
+        }
+    }
+
+    private func handle(_ connection: NWConnection, head: Data) {
+        let lines = String(decoding: head, as: UTF8.self).components(separatedBy: "\r\n")
+        let request = lines[0].split(separator: " ")
+        guard request.count >= 2 else {
+            connection.cancel()
+            return
+        }
+        let method = String(request[0])
+        var range: String?
+        for line in lines.dropFirst() {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            if parts.count == 2 && parts[0].lowercased() == "range" {
+                range = parts[1].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        let path = request[1].split(separator: "/").map(String.init)
+        guard method == "GET" || method == "HEAD",
+              path.count == 2, path[0] == token,
+              let resource = resources[path[1]] else {
+            reply(connection, status: 404)
+            return
+        }
+        let headOnly = method == "HEAD"
+        if resource.kind == .playlist {
+            servePlaylist(resource, on: connection, headOnly: headOnly)
+        } else {
+            serveData(resource, on: connection, range: range, headOnly: headOnly)
+        }
+    }
+
+    private func reply(_ connection: NWConnection, status: Int, headers: [String: String] = [:],
+                       body: Data = Data(), headOnly: Bool = false) {
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 206: reason = "Partial Content"
+        case 404: reason = "Not Found"
+        default: reason = "Error"
+        }
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        for (name, value) in headers { head += "\(name): \(value)\r\n" }
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Access-Control-Allow-Origin: *\r\n"
+        head += "Connection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        if !headOnly { payload.append(body) }
+        connection.send(content: payload, contentContext: .finalMessage, isComplete: true,
+                        completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    // MARK: - Upstream
+
+    /// Completion runs on `queue`. Tries the page's referrer first, then without it, because some
+    /// video servers reject a referrer the page itself never sends.
+    private func fetch(_ url: URL, range: String?,
+                       completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void) {
+        let host = url.host ?? ""
+        let usePageHeaders = !hostsWithoutPageHeaders.contains(host)
+        perform(url, range: range, includePageHeaders: usePageHeaders) { [weak self] data, response, error in
+            guard let self else { return }
+            guard usePageHeaders, let status = response?.statusCode, status == 401 || status == 403 else {
+                completion(data, response, error)
+                return
+            }
+            self.perform(url, range: range, includePageHeaders: false) { [weak self] data, response, error in
+                if let status = response?.statusCode, (200..<300).contains(status) {
+                    self?.hostsWithoutPageHeaders.insert(host)
+                }
+                completion(data, response, error)
+            }
+        }
+    }
+
+    private func perform(_ url: URL, range: String?, includePageHeaders: Bool,
+                         completion: @escaping (Data?, HTTPURLResponse?, Error?) -> Void) {
+        guard !isStopped else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpShouldHandleCookies = false
+        for (name, value) in context.headers(for: url, includePageHeaders: includePageHeaders) {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if let range { request.setValue(range, forHTTPHeaderField: "Range") }
+        let queue = self.queue
+        session.dataTask(with: request) { data, response, error in
+            queue.async { completion(data, response as? HTTPURLResponse, error) }
+        }.resume()
+    }
+
+    // MARK: - Playlists
+
+    private func servePlaylist(_ resource: Resource, on connection: NWConnection, headOnly: Bool) {
+        guard let url = resource.url, url.scheme?.lowercased().hasPrefix("http") == true else {
+            if let text = resource.text {
+                sendPlaylist(text, base: resource.base, on: connection, headOnly: headOnly)
+            } else {
+                reply(connection, status: 404)
+            }
+            return
+        }
+        fetch(url, range: nil) { [weak self] data, response, error in
+            guard let self else { return }
+            let status = response?.statusCode ?? 0
+            if let data, (200..<300).contains(status), Self.isPlaylist(data) {
+                self.sendPlaylist(String(decoding: data, as: UTF8.self), base: response?.url ?? url,
+                                  on: connection, headOnly: headOnly)
+                return
+            }
+            self.note("cast.proxy_playlist_refused", [
+                "host": url.host ?? "unknown",
+                "status": String(status),
+                "error": error?.localizedDescription ?? "none",
+                "usedCapturedCopy": String(resource.text != nil)
+            ])
+            if let text = resource.text {
+                self.sendPlaylist(text, base: resource.base, on: connection, headOnly: headOnly)
+            } else {
+                self.reply(connection, status: 502)
+            }
+        }
+    }
+
+    private func sendPlaylist(_ text: String, base: URL, on connection: NWConnection, headOnly: Bool) {
+        let body = Data(rewrite(text, base: base).utf8)
+        reply(connection, status: 200, headers: [
+            "Content-Type": "application/vnd.apple.mpegurl",
+            "Cache-Control": "no-cache"
+        ], body: body, headOnly: headOnly)
+    }
+
+    private static func isPlaylist(_ data: Data) -> Bool {
+        String(decoding: data.prefix(64), as: UTF8.self)
+            .drop { $0.isWhitespace || $0 == "\u{FEFF}" }
+            .hasPrefix("#EXTM3U")
+    }
+
+    /// Points every address in the playlist back at this server.
+    private func rewrite(_ playlist: String, base: URL) -> String {
+        var output: [String] = []
+        var nextIsPlaylist = false
+        for rawLine in playlist.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#") {
+                if line.hasPrefix("#EXT-X-STREAM-INF") { nextIsPlaylist = true }
+                output.append(rewriteAttribute(in: line, base: base))
+                continue
+            }
+            let kind: Kind = nextIsPlaylist ? .playlist : .segment
+            nextIsPlaylist = false
+            output.append(proxiedName(for: line, base: base, kind: kind) ?? line)
+        }
+        return output.joined(separator: "\n") + "\n"
+    }
+
+    private func rewriteAttribute(in line: String, base: URL) -> String {
+        let kind: Kind
+        if line.hasPrefix("#EXT-X-KEY:") || line.hasPrefix("#EXT-X-SESSION-KEY:") {
+            kind = .key
+        } else if line.hasPrefix("#EXT-X-MAP:") {
+            kind = .map
+        } else if line.hasPrefix("#EXT-X-MEDIA:") || line.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:")
+                    || line.hasPrefix("#EXT-X-RENDITION-REPORT:") {
+            kind = .playlist
+        } else if line.hasPrefix("#EXT-X-PART:") || line.hasPrefix("#EXT-X-PRELOAD-HINT:") {
+            kind = .segment
+        } else {
+            return line
+        }
+        guard let start = line.range(of: "URI=\""),
+              let end = line.range(of: "\"", range: start.upperBound..<line.endIndex),
+              let name = proxiedName(for: String(line[start.upperBound..<end.lowerBound]), base: base, kind: kind)
+        else { return line }
+        return line.replacingCharacters(in: start.upperBound..<end.lowerBound, with: name)
+    }
+
+    /// Nil for addresses that must stay as they are (data:, skd:).
+    private func proxiedName(for value: String, base: URL, kind: Kind) -> String? {
+        // Some players point their master playlist at in-memory copies; only the captured text exists.
+        if kind == .playlist, value.hasPrefix("blob:"), let text = capturedPlaylists[value] {
+            return register(url: nil, text: text, base: base, kind: kind, identity: value)
+        }
+        guard let url = StreamRegistry.resolve(value, against: base),
+              url.scheme?.lowercased().hasPrefix("http") == true else { return nil }
+        let text = kind == .playlist ? capturedPlaylists[url.absoluteString] : nil
+        return register(url: url, text: text, base: url, kind: kind)
+    }
+
+    /// Returns the file name a rewritten playlist uses for this resource.
+    private func register(url: URL?, text: String?, base: URL, kind: Kind, identity: String? = nil) -> String {
+        let key = kind.rawValue + "|" + (identity ?? url?.absoluteString ?? base.absoluteString)
+        if let name = names[key] { return name }
+        lastNumber += 1
+        let name = "\(lastNumber).\(Self.fileExtension(for: url, kind: kind))"
+        names[key] = name
+        resources[name] = Resource(url: url, text: text, base: base, kind: kind)
+        return name
+    }
+
+    private static func fileExtension(for url: URL?, kind: Kind) -> String {
+        switch kind {
+        case .playlist: return "m3u8"
+        case .key: return "key"
+        case .map: return "mp4"
+        case .segment:
+            let value = url?.pathExtension.lowercased() ?? ""
+            let known = ["ts", "m4s", "mp4", "m4v", "m4a", "aac", "vtt", "cmfv", "cmfa"]
+            return known.contains(value) ? value : "ts"
+        }
+    }
+
+    // MARK: - Segments and keys
+
+    private func serveData(_ resource: Resource, on connection: NWConnection, range: String?, headOnly: Bool) {
+        guard let url = resource.url else {
+            reply(connection, status: 404)
+            return
+        }
+        fetch(url, range: range) { [weak self] data, response, error in
+            guard let self else { return }
+            guard var body = data, let response, (200..<300).contains(response.statusCode) else {
+                self.note("cast.proxy_fetch_failed", [
+                    "kind": resource.kind.rawValue,
+                    "host": url.host ?? "unknown",
+                    "status": String(response?.statusCode ?? 0),
+                    "error": error?.localizedDescription ?? "none"
+                ])
+                self.reply(connection, status: response?.statusCode ?? 502)
+                return
+            }
+            let originalSize = body.count
+            if resource.kind == .segment && range == nil { body = Self.removingImageWrapper(body) }
+            let type = Self.contentType(for: body, kind: resource.kind, url: url)
+            if resource.kind == .segment && !self.didLogSegment {
+                self.didLogSegment = true
+                self.note("cast.proxy_first_segment", [
+                    "host": url.host ?? "unknown",
+                    "serverType": response.mimeType ?? "none",
+                    "sentType": type,
+                    "bytes": String(body.count),
+                    "wrapperBytesRemoved": String(originalSize - body.count)
+                ])
+            }
+            var headers = ["Content-Type": type, "Accept-Ranges": "bytes"]
+            if response.statusCode == 206, let contentRange = response.value(forHTTPHeaderField: "Content-Range") {
+                headers["Content-Range"] = contentRange
+            }
+            self.reply(connection, status: response.statusCode, headers: headers, body: body, headOnly: headOnly)
+        }
+    }
+
+    /// Some servers store MPEG-TS segments behind a picture header. Browsers' players skip it;
+    /// the TV does not, so send it only the video packets.
+    private static func removingImageWrapper(_ data: Data) -> Data {
+        let head = [UInt8](data.prefix(4))
+        let isPicture = head.starts(with: [0x89, 0x50, 0x4E, 0x47]) || head.starts(with: [0x47, 0x49, 0x46, 0x38])
+            || head.starts(with: [0xFF, 0xD8, 0xFF]) || head.starts(with: [0x42, 0x4D])
+        guard isPicture else { return data }
+        let bytes = [UInt8](data)
+        let packet = 188
+        guard bytes.count > packet * 3 else { return data }
+        for offset in 0..<min(bytes.count - packet * 2, 1_000_000)
+        where bytes[offset] == 0x47 && bytes[offset + packet] == 0x47 && bytes[offset + packet * 2] == 0x47 {
+            return Data(bytes[offset...])
+        }
+        return data
+    }
+
+    /// Video servers often label segments as images or text, which the TV refuses.
+    private static func contentType(for data: Data, kind: Kind, url: URL) -> String {
+        if kind == .key { return "application/octet-stream" }
+        let head = [UInt8](data.prefix(189))
+        if head.count > 188 && head[0] == 0x47 && head[188] == 0x47 { return "video/mp2t" }
+        if head.count >= 8 {
+            let box = String(decoding: head[4..<8], as: UTF8.self)
+            if ["ftyp", "styp", "moof", "sidx", "emsg", "prft"].contains(box) { return "video/mp4" }
+        }
+        if head.starts(with: Array("WEBVTT".utf8)) || head.starts(with: [0xEF, 0xBB, 0xBF, 0x57]) {
+            return "text/vtt"
+        }
+        // Packed audio segments start with an ID3 tag. Shorter markers would also match encrypted data.
+        if head.starts(with: Array("ID3".utf8)) {
+            return "audio/aac"
+        }
+        switch url.pathExtension.lowercased() {
+        case "m4s", "mp4", "m4v", "cmfv": return "video/mp4"
+        case "m4a", "cmfa": return "audio/mp4"
+        case "aac": return "audio/aac"
+        case "vtt": return "text/vtt"
+        default: return "video/mp2t"
+        }
+    }
+}
