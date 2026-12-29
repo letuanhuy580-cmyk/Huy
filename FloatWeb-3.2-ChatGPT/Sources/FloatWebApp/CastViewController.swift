@@ -274,7 +274,10 @@ final class CastViewController: UIViewController {
 
     private func describe(_ error: Error?) -> String {
         guard let error = error as NSError? else { return "unknown" }
-        return "\(error.domain) \(error.code)"
+        let detail = error.localizedDescription
+            .replacingOccurrences(of: "\\n", with: " ")
+            .prefix(120)
+        return "\(error.domain) \(error.code) \(detail)"
     }
 
     // MARK: - Observers
