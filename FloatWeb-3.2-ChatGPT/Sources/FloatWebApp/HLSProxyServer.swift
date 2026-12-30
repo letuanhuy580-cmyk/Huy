@@ -11,9 +11,10 @@ final class HLSProxyServer {
 
     private struct Resource {
         let url: URL?
-        let text: String?
+        var text: String?
         let base: URL
         let kind: Kind
+        let localFileURL: URL?
     }
 
     private let context: StreamRequestContext
@@ -29,6 +30,9 @@ final class HLSProxyServer {
     private var isStopped = false
     private var resources: [String: Resource] = [:]
     private var names: [String: String] = [:]
+    private var localFilesByName: [String: URL] = [:]
+    private var localPlaylistName: String?
+    private var latestLocalHLSContent: MSELocalHLSContent?
     private var lastNumber = 0
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var hostsWithoutPageHeaders = Set<String>()
@@ -116,9 +120,30 @@ final class HLSProxyServer {
     func entryURL(for stream: CastStream, host: String) -> URL? {
         queue.sync { () -> URL? in
             guard let port = self.port else { return nil }
+            self.localFilesByName = stream.localFiles
             let name = self.register(url: stream.url, text: stream.playlistText,
                                      base: stream.baseURL, kind: .playlist)
+            self.localPlaylistName = name
+            if let latest = self.latestLocalHLSContent {
+                self.localFilesByName = latest.files
+                if var resource = self.resources[name] {
+                    resource.text = latest.playlistText
+                    self.resources[name] = resource
+                }
+            }
             return URL(string: "http://\(host):\(port)/\(self.token)/\(name)")
+        }
+    }
+
+    /// Updates a user-initiated MSE-to-HLS relay as new complete fragments arrive.
+    func updateLocalHLS(_ content: MSELocalHLSContent) {
+        queue.async {
+            self.latestLocalHLSContent = content
+            self.localFilesByName = content.files
+            guard let name = self.localPlaylistName,
+                  var resource = self.resources[name] else { return }
+            resource.text = content.playlistText
+            self.resources[name] = resource
         }
     }
 
@@ -465,6 +490,9 @@ final class HLSProxyServer {
         }
         guard let url = StreamRegistry.resolve(value, against: base),
               url.scheme?.lowercased().hasPrefix("http") == true else { return nil }
+        if let localFile = localFilesByName[value] {
+            return register(localFileURL: localFile, base: base, kind: kind, identity: value)
+        }
         let text = kind == .playlist ? capturedPlaylists[url.absoluteString] : nil
         return register(url: url, text: text, base: url, kind: kind)
     }
@@ -476,7 +504,23 @@ final class HLSProxyServer {
         lastNumber += 1
         let name = "\(lastNumber).\(Self.fileExtension(for: url, kind: kind))"
         names[key] = name
-        resources[name] = Resource(url: url, text: text, base: base, kind: kind)
+        resources[name] = Resource(url: url, text: text, base: base, kind: kind, localFileURL: nil)
+        return name
+    }
+
+    private func register(localFileURL: URL, base: URL, kind: Kind, identity: String) -> String {
+        let key = kind.rawValue + "|local|" + identity
+        if let name = names[key] { return name }
+        lastNumber += 1
+        let name = "\(lastNumber).\(Self.fileExtension(for: localFileURL, kind: kind))"
+        names[key] = name
+        resources[name] = Resource(
+            url: localFileURL,
+            text: nil,
+            base: base,
+            kind: kind,
+            localFileURL: localFileURL
+        )
         return name
     }
 
@@ -495,6 +539,34 @@ final class HLSProxyServer {
     // MARK: - Segments and keys
 
     private func serveData(_ resource: Resource, on connection: NWConnection, range: String?, headOnly: Bool) {
+        if let localFileURL = resource.localFileURL {
+            do {
+                let data = try Data(contentsOf: localFileURL, options: [.mappedIfSafe])
+                let typeURL = URL(fileURLWithPath: localFileURL.lastPathComponent)
+                let contentType = Self.contentType(for: data, kind: resource.kind, url: typeURL)
+                var headers = ["Content-Type": contentType, "Accept-Ranges": "bytes"]
+                if let range, range.lowercased().hasPrefix("bytes=") {
+                    let value = String(range.dropFirst(6))
+                    let bounds = value.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+                    if let first = bounds.first, let start = Int(first), start >= 0, start < data.count {
+                        let requestedEnd = bounds.count > 1 ? Int(bounds[1]) : nil
+                        let end = min(max(start, requestedEnd ?? (data.count - 1)), data.count - 1)
+                        let chunk = data.subdata(in: start..<(end + 1))
+                        headers["Content-Range"] = "bytes \(start)-\(end)/\(data.count)"
+                        reply(connection, status: 206, headers: headers, body: chunk, headOnly: headOnly)
+                        return
+                    }
+                }
+                reply(connection, status: 200, headers: headers, body: data, headOnly: headOnly)
+            } catch {
+                note("cast.proxy_local_file_failed", [
+                    "name": localFileURL.lastPathComponent,
+                    "error": error.localizedDescription
+                ])
+                reply(connection, status: 404)
+            }
+            return
+        }
         guard let url = resource.url else {
             reply(connection, status: 404)
             return

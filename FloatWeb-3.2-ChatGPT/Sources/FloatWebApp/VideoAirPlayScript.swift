@@ -89,7 +89,7 @@ enum VideoAirPlayScript {
     };
   };
 
-  const requestNativeCast = (video, source) => {
+  const requestNativeCast = (video, source, captureID = "") => {
     report("page.video_airplay.native_cast_requested", video);
     try {
       const mediaSourceName = video.srcObject && video.srcObject.constructor
@@ -105,6 +105,7 @@ enum VideoAirPlayScript {
         page: location.href,
         ua: navigator.userAgent,
         sourceKind: sourceKind,
+        captureID: captureID,
         mediaID: video.dataset.floatwebAirPlayDiagId || "untracked",
         videoWidth: video.videoWidth || 0,
         videoHeight: video.videoHeight || 0,
@@ -242,7 +243,7 @@ enum VideoAirPlayScript {
       trustedGesture: trusted,
       userActivation: activation
     });
-    if (remotePolicy.reason === "explicit_legacy_airplay_denial") {
+    if (!remotePolicy.allowed) {
       report("page.video_airplay.blocked_by_page_policy", video, {
         reason: remotePolicy.reason
       });
@@ -269,7 +270,35 @@ enum VideoAirPlayScript {
     const label = button.querySelector("span");
     if (label) label.textContent = "AirPlay";
 
-    // Prefer WebKit's own playback-target picker for both direct URLs and MSE/Blob media.
+    // WebKit's AirPlay picker cannot use the page's in-memory MediaSource as a TV-loadable URL.
+    // Start FloatWeb's local HLS relay only after this trusted, explicit user tap.
+    if (scriptFed) {
+      let captureID = "";
+      try {
+        if (typeof window.__floatWebStartMSECapture === "function") {
+          captureID = window.__floatWebStartMSECapture(video) || "";
+        }
+      } catch (_) {}
+      if (!captureID) {
+        report("page.video_airplay.mse_capture_unavailable", video, {
+          trustedGesture: trusted,
+          userActivation: activation,
+          reason: "no_supported_unencrypted_muxed_fmp4_source_buffer"
+        });
+        if (label) label.textContent = "Không hỗ trợ";
+        return;
+      }
+      report("page.video_airplay.mse_capture_started", video, {
+        captureID: captureID,
+        trustedGesture: trusted,
+        userActivation: activation
+      });
+      requestNativeCast(video, source, captureID);
+      if (label) label.textContent = "Đang nối TV";
+      return;
+    }
+
+    // Direct URL video continues through WebKit's own playback-target picker.
     // This runs synchronously inside the real tap, so the transient user activation is preserved.
     // If the site only set the modern disableRemotePlayback flag, the explicit FloatWeb button
     // is the user's opt-in to allow remote playback for this video.

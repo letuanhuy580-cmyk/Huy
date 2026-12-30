@@ -1,0 +1,287 @@
+import Foundation
+
+/// A user-initiated relay for one unencrypted, multiplexed ISO-BMFF MediaSource buffer.
+/// It deliberately rejects encrypted/protected samples and never attempts decryption.
+struct MSELocalHLSContent {
+    let playlistText: String
+    let files: [String: URL]
+}
+
+final class MSECaptureStore {
+    private struct PartialPayload {
+        let expectedParts: Int
+        let kind: String
+        let sequence: Int
+        let duration: Double
+        var parts: [Int: Data] = [:]
+    }
+
+    private struct Segment {
+        let sequence: Int
+        let duration: Double
+        let fileName: String
+        let fileURL: URL
+        let bytes: Int
+    }
+
+    let captureID: String
+    let pageURL: URL?
+    let userAgent: String?
+
+    private let directory: URL
+    private var partials: [String: PartialPayload] = [:]
+    private var initializationFile: URL?
+    private var segments: [Segment] = []
+    private var nextSequence = 0
+    private var rejected = false
+    private var finished = false
+    private var lastSnapshotSignature = ""
+
+    var onUpdate: ((MSELocalHLSContent) -> Void)?
+    var onReject: ((String) -> Void)?
+    private(set) var failureReason: String?
+
+    init(captureID: String, pageURL: URL?, userAgent: String?) {
+        self.captureID = captureID
+        self.pageURL = pageURL
+        self.userAgent = userAgent
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FloatWeb-MSE-\(captureID)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    func receive(_ body: [String: Any]) {
+        guard !rejected, !finished,
+              body["captureID"] as? String == captureID,
+              body["type"] as? String == "mse_payload",
+              let kind = body["payloadKind"] as? String,
+              kind == "init" || kind == "segment",
+              let payloadID = body["payloadID"] as? String,
+              let part = body["part"] as? Int,
+              let parts = body["parts"] as? Int,
+              parts > 0, parts <= 44, part >= 0, part < parts,
+              let mime = body["mime"] as? String,
+              mime.lowercased().hasPrefix("video/mp4"),
+              let encoded = body["data"] as? String,
+              let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count <= 96 * 1024 else { return }
+
+        let sequence = body["sequence"] as? Int ?? 0
+        let duration = body["duration"] as? Double ?? 0
+        let key = "\(kind)|\(payloadID)"
+        if partials[key] == nil && partials.count >= 8 {
+            partials.removeAll()
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_partial_payloads_cleared", fields: [
+                "reason": "incomplete_payload_limit"
+            ])
+        }
+        var partial = partials[key] ?? PartialPayload(
+            expectedParts: parts, kind: kind, sequence: sequence, duration: duration
+        )
+        guard partial.expectedParts == parts, partial.kind == kind else {
+            partials[key] = nil
+            return
+        }
+        partial.parts[part] = bytes
+        partials[key] = partial
+
+        guard partial.parts.count == partial.expectedParts else { return }
+        partials[key] = nil
+
+        var combined = Data()
+        for index in 0..<partial.expectedParts {
+            guard let fragment = partial.parts[index] else { return }
+            combined.append(fragment)
+        }
+        guard combined.count <= 4 * 1024 * 1024 else {
+            reject("append_over_4mb")
+            return
+        }
+
+        if kind == "init" {
+            acceptInitialization(combined)
+        } else {
+            acceptSegment(combined, sequence: sequence, duration: duration)
+        }
+    }
+
+    func finish() {
+        guard !rejected, !finished else { return }
+        finished = true
+        AirPlayDiagnostics.shared.record(event: "cast.mse_relay_finished", fields: [
+            "segments": String(segments.count)
+        ])
+        publishSnapshot()
+    }
+
+    func currentContent() -> MSELocalHLSContent? {
+        makeSnapshot(deduplicate: false)
+    }
+
+    func makeCastStream(context: StreamRequestContext) -> CastStream? {
+        guard let snapshot = currentContent(), let pageURL = pageURL else { return nil }
+        return CastStream(
+            url: nil,
+            playlistText: snapshot.playlistText,
+            baseURL: pageURL,
+            isHLS: true,
+            capturedPlaylists: [:],
+            context: context,
+            localFiles: snapshot.files
+        )
+    }
+
+    private func acceptInitialization(_ data: Data) {
+        guard Self.containsBox("ftyp", in: data),
+              Self.containsBox("moov", in: data) else {
+            reject("initialization_missing_ftyp_or_moov")
+            return
+        }
+        guard !Self.containsProtectedBox(in: data) else {
+            reject("protected_initialization_detected")
+            return
+        }
+
+        let file = directory.appendingPathComponent("mse-init.mp4")
+        do {
+            try data.write(to: file, options: .atomic)
+            initializationFile = file
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_accepted", fields: [
+                "bytes": String(data.count)
+            ])
+            publishSnapshot()
+        } catch {
+            reject("initialization_write_failed")
+        }
+    }
+
+    private func acceptSegment(_ data: Data, sequence: Int, duration: Double) {
+        guard Self.containsBox("moof", in: data),
+              Self.containsBox("mdat", in: data) else {
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_rejected", fields: [
+                "reason": "append_is_not_complete_fmp4_segment",
+                "bytes": String(data.count)
+            ])
+            return
+        }
+        guard !Self.containsProtectedBox(in: data) else {
+            reject("protected_fragment_detected")
+            return
+        }
+        guard duration.isFinite, duration >= 0.15, duration <= 30 else {
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_rejected", fields: [
+                "reason": "duration_unavailable_or_out_of_range",
+                "duration": String(format: "%.3f", duration)
+            ])
+            return
+        }
+
+        nextSequence = max(nextSequence + 1, sequence)
+        let fileName = String(format: "mse-%06d.m4s", nextSequence)
+        let file = directory.appendingPathComponent(fileName)
+        do {
+            try data.write(to: file, options: .atomic)
+            segments.append(Segment(
+                sequence: nextSequence,
+                duration: duration,
+                fileName: fileName,
+                fileURL: file,
+                bytes: data.count
+            ))
+            // Retain a rolling window. The TV only needs the current live window; old bytes
+            // are not accumulated for the full length of a long movie.
+            while segments.count > 32 {
+                let old = segments.removeFirst()
+                try? FileManager.default.removeItem(at: old.fileURL)
+            }
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_accepted", fields: [
+                "sequence": String(nextSequence),
+                "bytes": String(data.count),
+                "duration": String(format: "%.3f", duration),
+                "windowSegments": String(segments.count)
+            ])
+            publishSnapshot()
+        } catch {
+            reject("segment_write_failed")
+        }
+    }
+
+    private func makeSnapshot(deduplicate: Bool) -> MSELocalHLSContent? {
+        guard let initializationFile, !segments.isEmpty else { return nil }
+        let current = Array(segments.suffix(12))
+        guard !current.isEmpty else { return nil }
+
+        let targetDuration = max(1, Int(ceil(current.map(\.duration).max() ?? 1)))
+        let totalDuration = current.reduce(0) { $0 + $1.duration }
+        if !finished {
+            guard current.count >= 3,
+                  totalDuration >= Double(targetDuration * 3) else { return nil }
+        }
+        var playlist = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-TARGETDURATION:\(targetDuration)",
+            "#EXT-X-MEDIA-SEQUENCE:\(current[0].sequence)",
+            "#EXT-X-MAP:URI=\"mse-init.mp4\""
+        ]
+        var files: [String: URL] = ["mse-init.mp4": initializationFile]
+        for segment in current {
+            playlist.append(String(format: "#EXTINF:%.3f,", locale: Locale(identifier: "en_US_POSIX"), segment.duration))
+            playlist.append(segment.fileName)
+            files[segment.fileName] = segment.fileURL
+        }
+        let signature = (finished ? "end|" : "live|") +
+            current.map { "\($0.sequence):\($0.bytes)" }.joined(separator: ",")
+        if finished { playlist.append("#EXT-X-ENDLIST") }
+        if deduplicate {
+            guard signature != lastSnapshotSignature else { return nil }
+            lastSnapshotSignature = signature
+        }
+        return MSELocalHLSContent(playlistText: playlist.joined(separator: "\n") + "\n", files: files)
+    }
+
+    private func publishSnapshot() {
+        guard let snapshot = makeSnapshot(deduplicate: true) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.rejected else { return }
+            self.onUpdate?(snapshot)
+        }
+    }
+
+    private func reject(_ reason: String) {
+        guard !rejected else { return }
+        rejected = true
+        failureReason = reason
+        AirPlayDiagnostics.shared.record(event: "cast.mse_relay_rejected", fields: [
+            "reason": reason
+        ])
+        onUpdate = nil
+        let callback = onReject
+        DispatchQueue.main.async { callback?(reason) }
+    }
+
+    private static func containsBox(_ type: String, in data: Data) -> Bool {
+        guard type.utf8.count == 4, data.count >= 8 else { return false }
+        let needle = Array(type.utf8)
+        let bytes = [UInt8](data)
+        guard bytes.count >= 8 else { return false }
+        for index in 4...(bytes.count - 4) {
+            if bytes[index] == needle[0],
+               bytes[index + 1] == needle[1],
+               bytes[index + 2] == needle[2],
+               bytes[index + 3] == needle[3] {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func containsProtectedBox(in data: Data) -> Bool {
+        // These ISO-BMFF boxes/markers indicate encrypted or DRM-oriented media.
+        let markers = ["pssh", "sinf", "schm", "tenc", "encv", "enca", "senc", "saiz", "saio"]
+        return markers.contains { containsBox($0, in: data) }
+    }
+}

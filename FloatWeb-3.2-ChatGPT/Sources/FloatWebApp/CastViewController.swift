@@ -435,9 +435,21 @@ final class CastViewController: UIViewController {
         try? session.setActive(true)
     }
 
-    /// Refresh the relay's manifest cache from the page while its live playlist advances.
+    /// Refresh a page-captured HLS playlist while the stream is live.
     func updateCapturedPlaylists(_ playlists: [String: String]) {
         proxy?.updateCapturedPlaylists(playlists)
+    }
+
+    /// Publish newly captured MSE fragments to the active local HLS playlist.
+    func updateLocalHLS(_ content: MSELocalHLSContent) {
+        proxy?.updateLocalHLS(content)
+    }
+
+    func relayDidFail(reason: String) {
+        hintLabel.text = "Luồng video không thể tiếp tục: \(reason)"
+        AirPlayDiagnostics.shared.record(event: "cast.mse_relay_ui_failure", fields: [
+            "reason": reason
+        ])
     }
 
     private func tearDown() {

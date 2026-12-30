@@ -5,6 +5,16 @@ import AVFoundation
 import MediaPlayer
 
 final class BrowserViewController: UIViewController {
+    private struct PendingMSECast {
+        let captureID: String
+        let webView: WKWebView
+        let pageURL: URL
+        let userAgent: String?
+        let duration: Double
+        let mediaID: String?
+        let cookies: [HTTPCookie]
+    }
+
     private let maxTabs = 12
     private let defaults = UserDefaults.standard
     private let homeURL = URL(string: "https://www.google.com")!
@@ -21,6 +31,9 @@ final class BrowserViewController: UIViewController {
     private var observations: [NSKeyValueObservation] = []
     private let streamRegistry = StreamRegistry()
     private var castController: CastViewController?
+    private var mseCaptureStores: [String: MSECaptureStore] = [:]
+    private var pendingMSECast: PendingMSECast?
+    private var activeMSECaptureID: String?
 
     private let backgroundGradient = CAGradientLayer()
     private let topRow = UIStackView()
@@ -762,40 +775,189 @@ final class BrowserViewController: UIViewController {
 
     // MARK: - Casting to the TV
 
-    /// Stream reports from StreamSnifferScript, and the cast request of the on-video button.
+    /// Handles page stream reports and user-initiated MSE relay messages.
     private func receivedStreamMessage(_ message: WKScriptMessage) {
         guard let body = message.body as? [String: Any],
               let type = body["type"] as? String,
               let webView = message.webView else { return }
         let frameURL = message.frameInfo.request.url
-        guard type == "cast" else {
-            streamRegistry.add(body, type: type, from: webView, frameURL: frameURL)
-            if type == "playlist", let castController {
-                castController.updateCapturedPlaylists(
-                    streamRegistry.playlistTexts(for: webView, pageURL: frameURL)
-                )
+
+        switch type {
+        case "mse_capture_start":
+            // A web page cannot silently enroll its media in the local relay.
+            guard hasRecentTrustedGesture(in: webView),
+                  let captureID = body["captureID"] as? String,
+                  !captureID.isEmpty else {
+                AirPlayDiagnostics.shared.record(event: "cast.mse_capture_start_ignored", fields: [
+                    "reason": "missing_recent_trusted_gesture"
+                ])
+                return
+            }
+            let pageURL = (body["page"] as? String).flatMap { URL(string: $0) } ?? frameURL ?? webView.url
+            _ = prepareMSECaptureStore(
+                captureID: captureID,
+                pageURL: pageURL,
+                userAgent: body["ua"] as? String,
+                webView: webView,
+                mime: body["mime"] as? String
+            )
+            maybePresentPendingMSECast(for: captureID)
+            return
+
+        case "mse_payload":
+            guard let captureID = body["captureID"] as? String,
+                  let store = mseCaptureStores[captureID] else { return }
+            store.receive(body)
+            return
+
+        case "mse_capture_rejected":
+            AirPlayDiagnostics.shared.record(event: "cast.mse_capture_rejected_by_page", fields: [
+                "reason": body["reason"] as? String ?? "unsupported",
+                "mime": body["mime"] as? String ?? "unknown"
+            ])
+            if pendingMSECast == nil {
+                showCastUnavailable("Nguồn MSE này chưa thể chuyển thành luồng tương thích với TV.")
             }
             return
+
+        case "mse_capture_fragment_skipped":
+            AirPlayDiagnostics.shared.record(event: "cast.mse_capture_fragment_skipped", fields: [
+                "reason": body["reason"] as? String ?? "unknown",
+                "bytes": String(describing: body["bytes"] ?? 0)
+            ])
+            return
+
+        case "mse_capture_end":
+            if let captureID = body["captureID"] as? String {
+                mseCaptureStores[captureID]?.finish()
+            }
+            return
+
+        default:
+            break
         }
-        // The page can post messages by itself, so the cast screen only opens right after a real tap.
-        guard hasRecentTrustedGesture(in: webView) else { return }
-        startCast(
-            from: webView,
-            duration: body["duration"] as? Double ?? 0,
-            position: body["currentTime"] as? Double ?? 0,
-            directURL: body["url"] as? String,
-            pageURL: (body["page"] as? String).flatMap { URL(string: $0) } ?? frameURL,
-            userAgent: body["ua"] as? String,
-            sourceKind: body["sourceKind"] as? String,
-            mediaID: body["mediaID"] as? String
+
+        guard type != "cast" else {
+            // The page can post messages by itself, so the cast screen only opens right after a real tap.
+            guard hasRecentTrustedGesture(in: webView) else { return }
+            startCast(
+                from: webView,
+                duration: body["duration"] as? Double ?? 0,
+                position: body["currentTime"] as? Double ?? 0,
+                directURL: body["url"] as? String,
+                pageURL: (body["page"] as? String).flatMap { URL(string: $0) } ?? frameURL,
+                userAgent: body["ua"] as? String,
+                sourceKind: body["sourceKind"] as? String,
+                mediaID: body["mediaID"] as? String,
+                mseCaptureID: body["captureID"] as? String
+            )
+            return
+        }
+
+        streamRegistry.add(body, type: type, from: webView, frameURL: frameURL)
+        if type == "playlist", let castController {
+            castController.updateCapturedPlaylists(
+                streamRegistry.playlistTexts(for: webView, pageURL: frameURL)
+            )
+        }
+    }
+
+    @discardableResult
+    private func prepareMSECaptureStore(captureID: String, pageURL: URL?,
+                                        userAgent: String?, webView: WKWebView,
+                                        mime: String?) -> MSECaptureStore {
+        if let existing = mseCaptureStores[captureID] { return existing }
+        let store = MSECaptureStore(
+            captureID: captureID,
+            pageURL: pageURL,
+            userAgent: userAgent
         )
+        mseCaptureStores[captureID] = store
+        store.onUpdate = { [weak self] content in
+            guard let self else { return }
+            if self.activeMSECaptureID == captureID {
+                self.castController?.updateLocalHLS(content)
+            } else {
+                self.maybePresentPendingMSECast(for: captureID)
+            }
+        }
+        store.onReject = { [weak self] reason in
+            guard let self else { return }
+            if self.activeMSECaptureID == captureID {
+                self.castController?.relayDidFail(reason: reason)
+                self.stopMSECapture(in: webView, captureID: captureID)
+                return
+            }
+            guard self.pendingMSECast?.captureID == captureID else { return }
+            self.pendingMSECast = nil
+            self.stopMSECapture(in: webView, captureID: captureID)
+            self.mseCaptureStores[captureID] = nil
+            self.showCastUnavailable("Không thể tạo luồng HLS từ video này (\(reason)). Hãy thử nguồn video HLS/MP4 trực tiếp.")
+        }
+        AirPlayDiagnostics.shared.record(event: "cast.mse_capture_store_ready", fields: [
+            "page": pageURL?.host ?? "unknown",
+            "mime": mime ?? "unknown"
+        ])
+        return store
     }
 
     private func startCast(from webView: WKWebView, duration: Double, position: Double,
                            directURL: String?, pageURL: URL?, userAgent: String?,
-                           sourceKind: String? = nil, mediaID: String? = nil) {
+                           sourceKind: String? = nil, mediaID: String? = nil,
+                           mseCaptureID: String? = nil) {
         guard castController == nil else { return }
         let framePage = pageURL ?? webView.url
+
+        if sourceKind == "blob" || sourceKind == "managed_media_source" {
+            guard let mseCaptureID, !mseCaptureID.isEmpty, let framePage else {
+                showCastUnavailable("FloatWeb chưa bắt đầu được bộ thu MSE cho video này.")
+                return
+            }
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self, weak webView] cookies in
+                DispatchQueue.main.async {
+                    guard let self, let webView, self.castController == nil else { return }
+                    let store = self.prepareMSECaptureStore(
+                        captureID: mseCaptureID,
+                        pageURL: framePage,
+                        userAgent: userAgent,
+                        webView: webView,
+                        mime: nil
+                    )
+                    if let failure = store.failureReason {
+                        self.stopMSECapture(in: webView, captureID: mseCaptureID)
+                        self.showCastUnavailable("Không thể tạo luồng video cục bộ (\(failure)).")
+                        self.mseCaptureStores[mseCaptureID] = nil
+                        return
+                    }
+                    self.pendingMSECast = PendingMSECast(
+                        captureID: mseCaptureID,
+                        webView: webView,
+                        pageURL: framePage,
+                        userAgent: userAgent,
+                        duration: duration,
+                        mediaID: mediaID,
+                        cookies: cookies
+                    )
+                    self.showNotice("Đang ghép luồng video để truyền lên TV…", seconds: 40)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 40) { [weak self, weak webView] in
+                        guard let self,
+                              self.pendingMSECast?.captureID == mseCaptureID,
+                              let webView else { return }
+                        self.pendingMSECast = nil
+                        self.stopMSECapture(in: webView, captureID: mseCaptureID)
+                        self.mseCaptureStores[mseCaptureID] = nil
+                        self.showCastUnavailable("FloatWeb chưa nhận đủ phân đoạn video hoàn chỉnh để mở luồng cho TV.")
+                    }
+                    AirPlayDiagnostics.shared.record(event: "cast.mse_relay_waiting_for_segments", fields: [
+                        "page": framePage.host ?? "unknown",
+                        "captureID": mseCaptureID
+                    ])
+                    self.maybePresentPendingMSECast(for: mseCaptureID)
+                }
+            }
+            return
+        }
+
         guard let captured = streamRegistry.candidate(
             for: webView,
             duration: duration,
@@ -809,8 +971,6 @@ final class BrowserViewController: UIViewController {
             AirPlayDiagnostics.shared.record(event: "cast.no_stream", fields: fields)
             if (Int(fields["dash"] ?? "0") ?? 0) > 0 {
                 showCastUnavailable("Video đang dùng DASH; FloatWeb chưa có nguồn HLS/MP4 tương thích để truyền.")
-            } else if sourceKind == "blob" || sourceKind == "managed_media_source" {
-                showCastUnavailable("Video đang phát qua MediaSource/Blob. FloatWeb đã thử bộ chọn AirPlay của WebKit; hiện chưa có luồng HLS/MP4 dự phòng tương thích.")
             } else {
                 showCastUnavailable("Chưa tìm được nguồn HLS/MP4 của video này để truyền.")
             }
@@ -842,35 +1002,112 @@ final class BrowserViewController: UIViewController {
                     "framePage": framePage?.host ?? "unknown",
                     "fairPlay": String(captured.hasFairPlay)
                 ])
-                let controller = CastViewController(stream: stream, startTime: captured.isLive ? 0 : position)
-                var pagePausedForExternalPlayback = false
-                controller.onExternalPlaybackChanged = { [weak webView] active in
-                    guard let webView else { return }
-                    let message = active ? "__floatweb_pause_media" : "__floatweb_resume_media"
-                    webView.evaluateJavaScript(
-                        "try { window.postMessage({ type: '\(message)' }, '*'); } catch (_) {}",
-                        completionHandler: nil
-                    )
-                    pagePausedForExternalPlayback = active
-                }
-                controller.onClose = { [weak self, weak webView] in
-                    if pagePausedForExternalPlayback {
-                        webView?.evaluateJavaScript(
-                            "try { window.postMessage({ type: '__floatweb_resume_media' }, '*'); } catch (_) {}",
-                            completionHandler: nil
-                        )
-                    }
-                    self?.castController = nil
-                }
-                // The web view stays in the window, so this never looks like leaving the page (auto-PiP).
-                controller.modalPresentationStyle = .overFullScreen
-                self.castController = controller
-                self.addressField.resignFirstResponder()
-                var presenter: UIViewController = self
-                while let presented = presenter.presentedViewController { presenter = presented }
-                presenter.present(controller, animated: true)
+                self.presentCastController(
+                    stream: stream,
+                    startTime: captured.isLive ? 0 : position,
+                    webView: webView,
+                    framePage: framePage,
+                    mseCaptureID: nil
+                )
             }
         }
+    }
+
+    private func maybePresentPendingMSECast(for captureID: String) {
+        guard let pending = pendingMSECast,
+              pending.captureID == captureID,
+              castController == nil,
+              let store = mseCaptureStores[captureID],
+              let content = store.currentContent() else { return }
+
+        pendingMSECast = nil
+        let context = StreamRequestContext(
+            pageURL: pending.pageURL,
+            userAgent: pending.userAgent,
+            cookies: pending.cookies
+        )
+        let stream = CastStream(
+            url: nil,
+            playlistText: content.playlistText,
+            baseURL: pending.pageURL,
+            isHLS: true,
+            capturedPlaylists: [:],
+            context: context,
+            localFiles: content.files
+        )
+        activeMSECaptureID = captureID
+        AirPlayDiagnostics.shared.record(event: "cast.mse_local_hls_ready", fields: [
+            "page": pending.pageURL.host ?? "unknown",
+            "segments": String(content.files.count - 1),
+            "playlistBytes": String(content.playlistText.utf8.count),
+            "videoSeconds": String(format: "%.1f", pending.duration.isFinite ? pending.duration : 0),
+            "mediaID": pending.mediaID ?? "unknown"
+        ])
+        presentCastController(
+            stream: stream,
+            startTime: 0,
+            webView: pending.webView,
+            framePage: pending.pageURL,
+            mseCaptureID: captureID
+        )
+    }
+
+    private func stopMSECapture(in webView: WKWebView, captureID: String) {
+        let encoded = (try? JSONSerialization.data(withJSONObject: [captureID])) ?? Data()
+        let literal = String(data: encoded, encoding: .utf8) ?? "[\"\"]"
+        let script = "try { const id = \(literal)[0]; window.postMessage({ type: '__floatweb_stop_mse_capture', captureID: id }, '*'); } catch (_) {}"
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func presentCastController(stream: CastStream, startTime: Double,
+                                       webView: WKWebView, framePage: URL?,
+                                       mseCaptureID: String?) {
+        guard castController == nil else { return }
+        let controller = CastViewController(stream: stream, startTime: startTime)
+        var pageMediaAdjustedForExternalPlayback = false
+        let restorePageMessage = mseCaptureID == nil ? "__floatweb_resume_media" : "__floatweb_unmute_media"
+        controller.onExternalPlaybackChanged = { [weak webView] active in
+            guard let webView else { return }
+            let message: String
+            if mseCaptureID != nil {
+                message = active ? "__floatweb_mute_media" : "__floatweb_unmute_media"
+            } else {
+                message = active ? "__floatweb_pause_media" : "__floatweb_resume_media"
+            }
+            webView.evaluateJavaScript(
+                "try { window.postMessage({ type: '\(message)' }, '*'); } catch (_) {}",
+                completionHandler: nil
+            )
+            pageMediaAdjustedForExternalPlayback = active
+        }
+        controller.onClose = { [weak self, weak webView] in
+            if pageMediaAdjustedForExternalPlayback {
+                webView?.evaluateJavaScript(
+                    "try { window.postMessage({ type: '\(restorePageMessage)' }, '*'); } catch (_) {}",
+                    completionHandler: nil
+                )
+            }
+            self?.castController = nil
+            if let mseCaptureID {
+                if let webView {
+                    self?.stopMSECapture(in: webView, captureID: mseCaptureID)
+                }
+                if self?.activeMSECaptureID == mseCaptureID {
+                    self?.activeMSECaptureID = nil
+                }
+                self?.mseCaptureStores[mseCaptureID] = nil
+                if self?.pendingMSECast?.captureID == mseCaptureID {
+                    self?.pendingMSECast = nil
+                }
+            }
+        }
+        // Keep the browser WebView in place underneath the relay screen.
+        controller.modalPresentationStyle = .overFullScreen
+        castController = controller
+        addressField.resignFirstResponder()
+        var presenter: UIViewController = self
+        while let presented = presenter.presentedViewController { presenter = presented }
+        presenter.present(controller, animated: true)
     }
 
     // MARK: - Picture in Picture and media controls
