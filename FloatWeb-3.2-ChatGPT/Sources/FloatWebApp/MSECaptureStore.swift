@@ -277,9 +277,14 @@ final class MSECaptureStore {
                 discontinuityBefore: discontinuity
             ))
             discontinuityPending = false
-            // Keep a rolling window; never accumulate the full movie in memory or on disk.
-            while segments.count > 32 {
+            // AirPlay clients may still be downloading a segment from a playlist that
+            // was served several refreshes ago. Keep a much wider on-disk grace window
+            // than the 24 entries exposed in the current live playlist.
+            var retainedBytes = segments.reduce(Int64(0)) { $0 + Int64($1.bytes) }
+            let maximumRetainedBytes: Int64 = 256 * 1024 * 1024
+            while segments.count > 96 || retainedBytes > maximumRetainedBytes {
                 let old = segments.removeFirst()
+                retainedBytes -= Int64(old.bytes)
                 try? FileManager.default.removeItem(at: old.fileURL)
             }
             pruneUnusedInitializationFiles()
@@ -288,6 +293,7 @@ final class MSECaptureStore {
                 "bytes": String(data.count),
                 "duration": String(format: "%.3f", duration),
                 "windowSegments": String(segments.count),
+                "retainedBytes": String(retainedBytes),
                 "initialization": initializationName,
                 "discontinuityBefore": String(discontinuity)
             ])
@@ -316,7 +322,9 @@ final class MSECaptureStore {
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
-        let targetDuration = max(1, Int((current.map(\.duration).max() ?? 1).rounded()))
+        // Round upward rather than to nearest: observed SourceBuffer appends are
+        // commonly 2.005s, and a 2s target leaves almost no tolerance for a late refresh.
+        let targetDuration = max(1, Int(ceil(current.map(\.duration).max() ?? 1)))
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
             guard current.count >= 6,
@@ -422,9 +430,24 @@ final class MSECaptureStore {
                 master.append("#EXT-X-MEDIA:" + attributes.joined(separator: ","))
                 addedTrackCount += 1
             }
+            // A TV may request WebVTT from a playlist snapshot that predates the
+            // current 24-segment window. Keep those files until their matching video
+            // segment ages out of the larger retained segment window.
+            let retainedSubtitleIDs = Set(subtitleTracks.keys.map(Self.safeSubtitleID))
+            let oldestRetainedSequence = segments.first?.sequence ?? first.sequence
             for staleName in Array(subtitleFileSignatures.keys) where !activeSubtitleFileNames.contains(staleName) {
-                try? FileManager.default.removeItem(at: directory.appendingPathComponent(staleName))
-                subtitleFileSignatures[staleName] = nil
+                let parts = staleName.split(separator: "-")
+                let trackID = parts.count >= 3 ? String(parts[1]) : ""
+                let sequenceText = parts.last.map {
+                    String($0).replacingOccurrences(of: ".vtt", with: "")
+                } ?? ""
+                let sequence = Int(sequenceText)
+                let shouldRetain = retainedSubtitleIDs.contains(trackID) &&
+                    (sequence.map { $0 >= oldestRetainedSequence } ?? false)
+                if !shouldRetain {
+                    try? FileManager.default.removeItem(at: directory.appendingPathComponent(staleName))
+                    subtitleFileSignatures[staleName] = nil
+                }
             }
             if addedTrackCount > 0 {
                 let peakRate = current.map {
@@ -434,8 +457,11 @@ final class MSECaptureStore {
                     Double(current.reduce(0) { $0 + $1.bytes }) * 8 /
                     max(totalDuration, 0.001)
                 ).rounded(.up))
-                let bandwidth = peakRate + 250_000
-                let averageBandwidth = min(bandwidth, averageRate + 128_000)
+                // The captured fragments are variable bitrate; add generous headroom
+                // so CoreMedia does not reject a valid high-bitrate segment as exceeding
+                // the variant declaration.
+                let bandwidth = max(peakRate * 2, averageRate + max(1_000_000, averageRate / 2))
+                let averageBandwidth = min(bandwidth, averageRate + max(500_000, averageRate / 3))
                 var codecs: [String] = []
                 for codec in sourceCodecs where !codecs.contains(codec) {
                     codecs.append(codec)

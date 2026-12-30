@@ -396,7 +396,9 @@ final class HLSProxyServer {
         note("cast.proxy_playlist_served", fields)
         reply(connection, status: 200, headers: [
             "Content-Type": "application/vnd.apple.mpegurl",
-            "Cache-Control": "no-cache"
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0"
         ], body: body, headOnly: headOnly)
     }
 
