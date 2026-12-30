@@ -441,10 +441,13 @@ final class MSECaptureStore {
     }
 
     private static func safeSubtitleID(_ value: String) -> String {
-        let scalars = Array(value.unicodeScalars)
-        let selected = Array(scalars.prefix(16)) + Array(scalars.suffix(16))
-        let encoded = selected.map { String($0.value, radix: 16) }.joined()
-        return String((encoded.isEmpty ? "track" : encoded).prefix(48))
+        // Never place signed subtitle URLs or query tokens in the TV-visible HLS playlist.
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in value.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return String(hash, radix: 16)
     }
 
     private static func hlsAttribute(_ value: String) -> String {
