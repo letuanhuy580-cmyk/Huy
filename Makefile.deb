@@ -1,0 +1,12 @@
+# Optional jailbreak package build. This is separate from direct IPA injection.
+ARCHS = arm64 arm64e
+TARGET = iphone:clang:latest:14.0
+
+include $(THEOS)/makefiles/common.mk
+
+TWEAK_NAME = FloatingBrowser
+FloatingBrowser_FILES = Tweak.xm
+FloatingBrowser_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+FloatingBrowser_FRAMEWORKS = UIKit WebKit
+
+include $(THEOS_MAKE_PATH)/tweak.mk
