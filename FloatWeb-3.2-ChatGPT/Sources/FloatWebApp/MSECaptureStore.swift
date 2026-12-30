@@ -36,6 +36,7 @@ final class MSECaptureStore {
     private var rejected = false
     private var finished = false
     private var lastSnapshotSignature = ""
+    private var fragmentLayoutLogCount = 0
 
     var onUpdate: ((MSELocalHLSContent) -> Void)?
     var onReject: ((String) -> Void)?
@@ -152,6 +153,8 @@ final class MSECaptureStore {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_accepted", fields: [
                 "bytes": String(data.count)
             ])
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_layout", fields:
+                Self.initializationLayout(data))
             publishSnapshot()
         } catch {
             reject("initialization_write_failed")
@@ -203,6 +206,11 @@ final class MSECaptureStore {
                 "duration": String(format: "%.3f", duration),
                 "windowSegments": String(segments.count)
             ])
+            if fragmentLayoutLogCount < 8 {
+                fragmentLayoutLogCount += 1
+                AirPlayDiagnostics.shared.record(event: "cast.mse_relay_fragment_layout", fields:
+                    Self.fragmentLayout(data, sequence: nextSequence))
+            }
             publishSnapshot()
         } catch {
             reject("segment_write_failed")
@@ -263,6 +271,157 @@ final class MSECaptureStore {
         onUpdate = nil
         let callback = onReject
         DispatchQueue.main.async { callback?(reason) }
+    }
+
+    private struct BMFFBox {
+        let type: String
+        let offset: Int
+        let size: Int
+        let headerSize: Int
+        var payloadOffset: Int { offset + headerSize }
+        var end: Int { offset + size }
+    }
+
+    private static func readUInt32(_ data: Data, at offset: Int) -> UInt32? {
+        guard offset >= 0, offset + 4 <= data.count else { return nil }
+        return (UInt32(data[offset]) << 24) |
+            (UInt32(data[offset + 1]) << 16) |
+            (UInt32(data[offset + 2]) << 8) |
+            UInt32(data[offset + 3])
+    }
+
+    private static func readUInt64(_ data: Data, at offset: Int) -> UInt64? {
+        guard let high = readUInt32(data, at: offset),
+              let low = readUInt32(data, at: offset + 4) else { return nil }
+        return (UInt64(high) << 32) | UInt64(low)
+    }
+
+    private static func boxes(in data: Data, range: Range<Int>) -> [BMFFBox] {
+        guard range.lowerBound >= 0, range.upperBound <= data.count,
+              range.lowerBound <= range.upperBound else { return [] }
+        var result: [BMFFBox] = []
+        var offset = range.lowerBound
+        while offset + 8 <= range.upperBound {
+            guard let shortSize = readUInt32(data, at: offset) else { break }
+            let type = String(decoding: data[(offset + 4)..<(offset + 8)], as: UTF8.self)
+            var headerSize = 8
+            var boxSize: UInt64
+            if shortSize == 1 {
+                guard let extended = readUInt64(data, at: offset + 8) else { break }
+                headerSize = 16
+                boxSize = extended
+            } else if shortSize == 0 {
+                boxSize = UInt64(range.upperBound - offset)
+            } else {
+                boxSize = UInt64(shortSize)
+            }
+            guard boxSize >= UInt64(headerSize),
+                  boxSize <= UInt64(Int.max),
+                  offset + Int(boxSize) <= range.upperBound else { break }
+            let size = Int(boxSize)
+            result.append(BMFFBox(type: type, offset: offset, size: size, headerSize: headerSize))
+            offset += size
+        }
+        return result
+    }
+
+    private static func childBoxes(_ box: BMFFBox, in data: Data) -> [BMFFBox] {
+        boxes(in: data, range: box.payloadOffset..<box.end)
+    }
+
+    private static func initializationLayout(_ data: Data) -> [String: String] {
+        let top = boxes(in: data, range: 0..<data.count)
+        guard let moov = top.first(where: { $0.type == "moov" }) else {
+            return ["topBoxes": top.map(\\.type).joined(separator: ","), "moov": "missing"]
+        }
+        let tracks = childBoxes(moov, in: data).filter { $0.type == "trak" }
+        var descriptions: [String] = []
+        for track in tracks {
+            let trackChildren = childBoxes(track, in: data)
+            let tkhd = trackChildren.first { $0.type == "tkhd" }
+            let mdia = trackChildren.first { $0.type == "mdia" }
+            var trackID = "unknown"
+            if let tkhd {
+                let version = data[tkhd.payloadOffset]
+                let idOffset = tkhd.payloadOffset + (version == 1 ? 20 : 12)
+                trackID = readUInt32(data, at: idOffset).map(String.init) ?? "unknown"
+            }
+            var handler = "unknown"
+            var sampleEntries: [String] = []
+            if let mdia {
+                let mediaChildren = childBoxes(mdia, in: data)
+                if let hdlr = mediaChildren.first(where: { $0.type == "hdlr" }) {
+                    let offset = hdlr.payloadOffset + 8
+                    if offset + 4 <= data.count {
+                        handler = String(decoding: data[offset..<(offset + 4)], as: UTF8.self)
+                    }
+                }
+                if let minf = mediaChildren.first(where: { $0.type == "minf" }) {
+                    if let stbl = childBoxes(minf, in: data).first(where: { $0.type == "stbl" }),
+                       let stsd = childBoxes(stbl, in: data).first(where: { $0.type == "stsd" }) {
+                        let entriesStart = stsd.payloadOffset + 8
+                        if entriesStart < stsd.end {
+                            sampleEntries = boxes(in: data, range: entriesStart..<stsd.end).map(\\.type)
+                        }
+                    }
+                }
+            }
+            descriptions.append("id=\\(trackID):handler=\\(handler):entries=\\(sampleEntries.joined(separator: "+"))")
+        }
+        let trex = top.first(where: { $0.type == "moov" })
+            .flatMap { childBoxes($0, in: data).first(where: { $0.type == "mvex" }) }
+            .map { childBoxes($0, in: data).filter { $0.type == "trex" } } ?? []
+        let trexIDs = trex.compactMap { readUInt32(data, at: $0.payloadOffset + 4) }.map(String.init)
+        return [
+            "topBoxes": top.map(\\.type).joined(separator: ","),
+            "trackCount": String(tracks.count),
+            "tracks": descriptions.joined(separator: "|"),
+            "trexTrackIDs": trexIDs.joined(separator: ",")
+        ]
+    }
+
+    private static func fragmentLayout(_ data: Data, sequence: Int) -> [String: String] {
+        let top = boxes(in: data, range: 0..<data.count)
+        let moofs = top.filter { $0.type == "moof" }
+        let mdatBytes = top.filter { $0.type == "mdat" }.reduce(0) { $0 + $1.size }
+        var trafDescriptions: [String] = []
+        var missingTFDT = false
+        for moof in moofs {
+            let moofChildren = childBoxes(moof, in: data)
+            for traf in moofChildren where traf.type == "traf" {
+                let children = childBoxes(traf, in: data)
+                let tfhd = children.first { $0.type == "tfhd" }
+                let tfdt = children.first { $0.type == "tfdt" }
+                let truns = children.filter { $0.type == "trun" }
+                let trackID = tfhd.flatMap {
+                    readUInt32(data, at: $0.payloadOffset + 4)
+                }.map(String.init) ?? "unknown"
+                var decodeTime = "missing"
+                if let tfdt {
+                    let version = data[tfdt.payloadOffset]
+                    if version == 1 {
+                        decodeTime = readUInt64(data, at: tfdt.payloadOffset + 4).map(String.init) ?? "invalid"
+                    } else {
+                        decodeTime = readUInt32(data, at: tfdt.payloadOffset + 4).map(String.init) ?? "invalid"
+                    }
+                } else {
+                    missingTFDT = true
+                }
+                let sampleCounts = truns.compactMap {
+                    readUInt32(data, at: $0.payloadOffset + 4)
+                }.map(String.init)
+                trafDescriptions.append("track=\\(trackID):tfdt=\\(decodeTime):trunSamples=\\(sampleCounts.joined(separator: "+"))")
+            }
+        }
+        return [
+            "sequence": String(sequence),
+            "topBoxes": top.map(\\.type).joined(separator: ","),
+            "moofCount": String(moofs.count),
+            "trafCount": String(trafDescriptions.count),
+            "trafs": trafDescriptions.joined(separator: "|"),
+            "mdatBytes": String(mdatBytes),
+            "missingTFDT": String(missingTFDT)
+        ]
     }
 
     private static func containsBox(_ type: String, in data: Data) -> Bool {

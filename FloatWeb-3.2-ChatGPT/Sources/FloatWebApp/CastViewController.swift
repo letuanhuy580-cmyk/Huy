@@ -403,14 +403,19 @@ final class CastViewController: UIViewController {
     private func recordPlayerFailure(_ error: Error?, item: AVPlayerItem, source: String) {
         guard let error = error as NSError? else { return }
         let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
-        let isExternalPlaybackUnsupported =
-            error.domain == "AVFoundationErrorDomain" && error.code == -11870
+        let classification: String
+        if underlying?.domain == "NSOSStatusErrorDomain" && underlying?.code == -12911 {
+            classification = "videotoolbox_video_decoder_malfunction"
+        } else if underlying?.domain == "NSOSStatusErrorDomain" && underlying?.code == -12909 {
+            classification = "videotoolbox_video_decoder_bad_data"
+        } else {
+            classification = "avfoundation_or_other_media_error"
+        }
         AirPlayDiagnostics.shared.record(event: "cast.player_error_detail", fields: [
             "source": source,
             "domain": error.domain,
             "code": String(error.code),
-            "classification": isExternalPlaybackUnsupported
-                ? "external_playback_not_supported_for_asset" : "other",
+            "classification": classification,
             "description": error.localizedDescription,
             "failureReason": error.localizedFailureReason ?? "none",
             "recoverySuggestion": error.localizedRecoverySuggestion ?? "none",

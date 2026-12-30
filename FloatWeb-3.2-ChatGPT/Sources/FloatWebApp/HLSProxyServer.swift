@@ -38,6 +38,7 @@ final class HLSProxyServer {
     private var hostsWithoutPageHeaders = Set<String>()
     private var refusedPlaylistURLs = Set<String>()
     private var didLogSegment = false
+    private var localFileServeLogCount = 0
 
     init(context: StreamRequestContext, capturedPlaylists: [String: String]) {
         self.context = context
@@ -544,16 +545,20 @@ final class HLSProxyServer {
                 let data = try Data(contentsOf: localFileURL, options: [.mappedIfSafe])
                 let typeURL = URL(fileURLWithPath: localFileURL.lastPathComponent)
                 let contentType = Self.contentType(for: data, kind: resource.kind, url: typeURL)
-                if resource.kind == .map || (resource.kind == .segment && !didLogSegment) {
+                if resource.kind == .map || resource.kind == .segment {
                     if resource.kind == .segment { didLogSegment = true }
-                    note("cast.proxy_local_file_served", [
-                        "kind": resource.kind.rawValue,
-                        "name": localFileURL.lastPathComponent,
-                        "bytes": String(data.count),
-                        "contentType": contentType,
-                        "headOnly": String(headOnly),
-                        "range": range ?? "none"
-                    ])
+                    if localFileServeLogCount < 40 {
+                        localFileServeLogCount += 1
+                        note("cast.proxy_local_file_served", [
+                            "requestNumber": String(localFileServeLogCount),
+                            "kind": resource.kind.rawValue,
+                            "name": localFileURL.lastPathComponent,
+                            "bytes": String(data.count),
+                            "contentType": contentType,
+                            "headOnly": String(headOnly),
+                            "range": range ?? "none"
+                        ])
+                    }
                 }
                 var headers = ["Content-Type": contentType, "Accept-Ranges": "bytes"]
                 if let range, range.lowercased().hasPrefix("bytes=") {
