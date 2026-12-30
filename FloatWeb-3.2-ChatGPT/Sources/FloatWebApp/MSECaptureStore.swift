@@ -39,6 +39,9 @@ final class MSECaptureStore {
     private var partials: [String: PartialPayload] = [:]
     private var initializationFiles: [String: URL] = [:]
     private var currentInitializationName: String?
+    private var videoTrackID: UInt32?
+    private var videoDefaultSampleFlags: UInt32?
+    private var currentGenerationHasRandomAccessPoint = false
     // expectedBufferID changes as soon as the WebView reports a source handoff;
     // activeBufferID changes only after that source's init segment is accepted.
     private var expectedBufferID: String?
@@ -293,8 +296,10 @@ final class MSECaptureStore {
             let previousInitializationName = currentInitializationName
             let previousSegmentCount = segments.count
             if previousInitializationName != nil {
-                // Each discarded source generation advances the HLS discontinuity sequence.
-                discontinuitySequenceNumber += 1
+                // Preserve only discontinuity tags that disappear with the retired
+                // generation. The replacement generation's first segment keeps its
+                // own #EXT-X-DISCONTINUITY marker in the new playlist.
+                discontinuitySequenceNumber += segments.filter { $0.discontinuityBefore }.count
                 // A new init segment defines a new decode/timestamp domain. Retire
                 // the old files for in-flight TV requests, but do not expose their
                 // media segments in the replacement HLS timeline.
@@ -314,6 +319,11 @@ final class MSECaptureStore {
             }
             activeBufferID = bufferID
             expectedBufferID = bufferID
+            let metadata = Self.videoTrackMetadata(data)
+            videoTrackID = metadata?.trackID
+            videoDefaultSampleFlags = metadata?.defaultSampleFlags
+            currentGenerationHasRandomAccessPoint = false
+            fragmentLayoutLogCount = 0
             initializationFiles[fileName] = file
             currentInitializationName = fileName
             pruneUnusedInitializationFiles()
@@ -325,8 +335,10 @@ final class MSECaptureStore {
                 "previousBufferID": previousBufferID ?? "none",
                 "afterExistingSegments": String(previousSegmentCount > 0)
             ])
-            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_layout", fields:
-                Self.initializationLayout(data))
+            var layout = Self.initializationLayout(data)
+            layout["videoTrackID"] = videoTrackID.map { String($0) } ?? "unknown"
+            layout["videoTrexDefaultSampleFlags"] = videoDefaultSampleFlags.map { String($0) } ?? "unknown"
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_layout", fields: layout)
             publishSnapshot()
         } catch {
             reject("initialization_write_failed")
@@ -362,6 +374,26 @@ final class MSECaptureStore {
                 "activeBufferID": activeBufferID ?? "none"
             ])
             return
+        }
+
+        if !currentGenerationHasRandomAccessPoint {
+            let access = Self.firstVideoSampleAccess(
+                in: data,
+                videoTrackID: videoTrackID,
+                trexDefaultFlags: videoDefaultSampleFlags
+            )
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_random_access_gate", fields: [
+                "bufferID": bufferID,
+                "source": access.source,
+                "sampleFlags": access.flags.map { String($0) } ?? "unknown",
+                "firstVideoSampleSync": access.isSync.map { String($0) } ?? "unknown",
+                "action": access.isSync == false ? "skip_until_sync_sample" : "accept"
+            ])
+            if access.isSync == false {
+                return
+            }
+            // Unknown flag layouts remain compatible, but are visible in diagnostics.
+            currentGenerationHasRandomAccessPoint = true
         }
 
         nextSequence = max(nextSequence + 1, sequence)
@@ -403,7 +435,12 @@ final class MSECaptureStore {
             if fragmentLayoutLogCount < 8 {
                 fragmentLayoutLogCount += 1
                 AirPlayDiagnostics.shared.record(event: "cast.mse_relay_fragment_layout", fields:
-                    Self.fragmentLayout(data, sequence: nextSequence))
+                    Self.fragmentLayout(
+                        data,
+                        sequence: nextSequence,
+                        videoTrackID: videoTrackID,
+                        trexDefaultFlags: videoDefaultSampleFlags
+                    ))
             }
             publishSnapshot()
         } catch {
@@ -423,6 +460,7 @@ final class MSECaptureStore {
                 old = retiredSegments.removeFirst()
             } else if segments.count > 1 {
                 old = segments.removeFirst()
+                if old.discontinuityBefore { discontinuitySequenceNumber += 1 }
             } else {
                 break
             }
@@ -449,6 +487,9 @@ final class MSECaptureStore {
         // playable buffer, then publish only the latest initialization generation.
         let activeSegments = segments.filter { $0.initializationName == activeInitializationName }
         let current = Array(activeSegments.suffix(24))
+        let omittedPrefixCount = max(0, activeSegments.count - current.count)
+        let windowDiscontinuitySequence = discontinuitySequenceNumber +
+            activeSegments.prefix(omittedPrefixCount).filter { $0.discontinuityBefore }.count
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
@@ -467,10 +508,11 @@ final class MSECaptureStore {
         var playlist = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
-            "#EXT-X-DISCONTINUITY-SEQUENCE:\(discontinuitySequenceNumber)",
+            "#EXT-X-DISCONTINUITY-SEQUENCE:\(windowDiscontinuitySequence)",
             "#EXT-X-TARGETDURATION:\(targetDuration)",
             "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
         ]
+        if first.discontinuityBefore { playlist.append("#EXT-X-DISCONTINUITY") }
         playlist.append("#EXT-X-MAP:URI=\"\(first.initializationName)\"")
         var files: [String: URL] = [first.initializationName: firstMapURL]
         var currentMapName = first.initializationName
@@ -498,7 +540,7 @@ final class MSECaptureStore {
             "\($0):\(subtitleRevisions[$0] ?? 0)"
         }.joined(separator: ",")
         let signature = (finished ? "end|" : "live|") +
-            "discontinuity|\(discontinuitySequenceNumber)|target|\(fixedTargetDuration ?? 0)|" +
+            "discontinuity|\(windowDiscontinuitySequence)|target|\(fixedTargetDuration ?? 0)|" +
             segmentSignature +
             "|codecs|" + sourceCodecs.sorted().joined(separator: ",") +
             "|subs|" + trackSignature
@@ -512,7 +554,8 @@ final class MSECaptureStore {
                 "startTime": String(format: "%.3f", first.startTime),
                 "endTime": String(format: "%.3f", (current.last?.startTime ?? first.startTime) + (current.last?.duration ?? first.duration)),
                 "segments": String(current.count),
-                "discontinuitySequence": String(discontinuitySequenceNumber),
+                "discontinuitySequence": String(windowDiscontinuitySequence),
+                "firstSegmentDiscontinuity": String(first.discontinuityBefore),
                 "subtitleTracks": String(subtitleTracks.count)
             ])
         }
@@ -540,10 +583,11 @@ final class MSECaptureStore {
                 var subtitleLines = [
                     "#EXTM3U",
                     "#EXT-X-VERSION:3",
-                    "#EXT-X-DISCONTINUITY-SEQUENCE:\(discontinuitySequenceNumber)",
+                    "#EXT-X-DISCONTINUITY-SEQUENCE:\(windowDiscontinuitySequence)",
                     "#EXT-X-TARGETDURATION:\(targetDuration)",
                     "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
                 ]
+                if first.discontinuityBefore { subtitleLines.append("#EXT-X-DISCONTINUITY") }
                 for (index, segment) in current.enumerated() {
                     if index > 0 && segment.discontinuityBefore {
                         subtitleLines.append("#EXT-X-DISCONTINUITY")
@@ -828,10 +872,138 @@ final class MSECaptureStore {
         ]
     }
 
-    private static func fragmentLayout(_ data: Data, sequence: Int) -> [String: String] {
+    private struct VideoTrackMetadata {
+        let trackID: UInt32
+        let defaultSampleFlags: UInt32?
+    }
+
+    private struct VideoSampleAccess {
+        let flags: UInt32?
+        let source: String
+
+        var isSync: Bool? {
+            guard let flags else { return nil }
+            return (flags & 0x0001_0000) == 0
+        }
+    }
+
+    private static func videoTrackMetadata(_ data: Data) -> VideoTrackMetadata? {
+        let top = boxes(in: data, range: 0..<data.count)
+        guard let moov = top.first(where: { $0.type == "moov" }) else { return nil }
+        let moovChildren = childBoxes(moov, in: data)
+        var videoID: UInt32?
+
+        for track in moovChildren where track.type == "trak" {
+            let children = childBoxes(track, in: data)
+            guard let tkhd = children.first(where: { $0.type == "tkhd" }),
+                  let mdia = children.first(where: { $0.type == "mdia" }),
+                  let hdlr = childBoxes(mdia, in: data).first(where: { $0.type == "hdlr" }) else {
+                continue
+            }
+            let handlerOffset = hdlr.payloadOffset + 8
+            guard handlerOffset + 4 <= hdlr.end,
+                  String(decoding: data[handlerOffset..<(handlerOffset + 4)], as: UTF8.self) == "vide",
+                  tkhd.payloadOffset < tkhd.end else {
+                continue
+            }
+            let version = data[tkhd.payloadOffset]
+            let idOffset = tkhd.payloadOffset + (version == 1 ? 20 : 12)
+            videoID = readUInt32(data, at: idOffset)
+            break
+        }
+
+        guard let videoID else { return nil }
+        let mvex = moovChildren.first(where: { $0.type == "mvex" })
+        let trexBoxes = mvex.map { childBoxes($0, in: data).filter { $0.type == "trex" } } ?? []
+        let matchingTrex = trexBoxes.first {
+            readUInt32(data, at: $0.payloadOffset + 4) == videoID
+        }
+        let defaultFlags = matchingTrex.flatMap {
+            readUInt32(data, at: $0.payloadOffset + 20)
+        }
+        return VideoTrackMetadata(trackID: videoID, defaultSampleFlags: defaultFlags)
+    }
+
+    private static func readUInt24(_ data: Data, at offset: Int) -> UInt32? {
+        guard offset >= 0, offset + 3 <= data.count else { return nil }
+        return (UInt32(data[offset]) << 16) |
+            (UInt32(data[offset + 1]) << 8) |
+            UInt32(data[offset + 2])
+    }
+
+    private static func firstVideoSampleAccess(
+        in data: Data,
+        videoTrackID: UInt32?,
+        trexDefaultFlags: UInt32?
+    ) -> VideoSampleAccess {
+        guard let videoTrackID else {
+            return VideoSampleAccess(flags: nil, source: "video_track_unknown")
+        }
+
+        let top = boxes(in: data, range: 0..<data.count)
+        for moof in top where moof.type == "moof" {
+            for traf in childBoxes(moof, in: data) where traf.type == "traf" {
+                let children = childBoxes(traf, in: data)
+                guard let tfhd = children.first(where: { $0.type == "tfhd" }),
+                      readUInt32(data, at: tfhd.payloadOffset + 4) == videoTrackID else {
+                    continue
+                }
+
+                let tfhdFlags = readUInt24(data, at: tfhd.payloadOffset + 1) ?? 0
+                var tfhdCursor = tfhd.payloadOffset + 8
+                if (tfhdFlags & 0x000001) != 0 { tfhdCursor += 8 } // base_data_offset
+                if (tfhdFlags & 0x000002) != 0 { tfhdCursor += 4 } // sample_description_index
+                if (tfhdFlags & 0x000008) != 0 { tfhdCursor += 4 } // default_sample_duration
+                if (tfhdFlags & 0x000010) != 0 { tfhdCursor += 4 } // default_sample_size
+                let tfhdDefaultFlags = (tfhdFlags & 0x000020) != 0
+                    ? readUInt32(data, at: tfhdCursor) : nil
+                let defaultFlags = tfhdDefaultFlags ?? trexDefaultFlags
+                let defaultSource = tfhdDefaultFlags != nil ? "tfhd_default" :
+                    (trexDefaultFlags != nil ? "trex_default" : "unknown")
+
+                guard let trun = children.first(where: { $0.type == "trun" }),
+                      let sampleCount = readUInt32(data, at: trun.payloadOffset + 4),
+                      sampleCount > 0 else {
+                    return VideoSampleAccess(flags: defaultFlags, source: defaultSource)
+                }
+
+                let trunFlags = readUInt24(data, at: trun.payloadOffset + 1) ?? 0
+                var trunCursor = trun.payloadOffset + 8
+                if (trunFlags & 0x000001) != 0 { trunCursor += 4 } // data_offset
+                if (trunFlags & 0x000004) != 0 {
+                    return VideoSampleAccess(
+                        flags: readUInt32(data, at: trunCursor),
+                        source: "trun_first_sample_flags"
+                    )
+                }
+                if (trunFlags & 0x000400) != 0 {
+                    if (trunFlags & 0x000100) != 0 { trunCursor += 4 }
+                    if (trunFlags & 0x000200) != 0 { trunCursor += 4 }
+                    return VideoSampleAccess(
+                        flags: readUInt32(data, at: trunCursor),
+                        source: "trun_sample_flags"
+                    )
+                }
+                return VideoSampleAccess(flags: defaultFlags, source: defaultSource)
+            }
+        }
+        return VideoSampleAccess(flags: nil, source: "video_traf_not_found")
+    }
+
+    private static func fragmentLayout(
+        _ data: Data,
+        sequence: Int,
+        videoTrackID: UInt32?,
+        trexDefaultFlags: UInt32?
+    ) -> [String: String] {
         let top = boxes(in: data, range: 0..<data.count)
         let moofs = top.filter { $0.type == "moof" }
         let mdatBytes = top.filter { $0.type == "mdat" }.reduce(0) { $0 + $1.size }
+        let access = firstVideoSampleAccess(
+            in: data,
+            videoTrackID: videoTrackID,
+            trexDefaultFlags: trexDefaultFlags
+        )
         var trafDescriptions: [String] = []
         var missingTFDT = false
         for moof in moofs {
@@ -868,6 +1040,9 @@ final class MSECaptureStore {
             "trafCount": String(trafDescriptions.count),
             "trafs": trafDescriptions.joined(separator: "|"),
             "mdatBytes": String(mdatBytes),
+            "videoFirstSampleFlags": access.flags.map { String($0) } ?? "unknown",
+            "videoFirstSampleFlagsSource": access.source,
+            "videoFirstSampleSync": access.isSync.map { String($0) } ?? "unknown",
             "missingTFDT": String(missingTFDT)
         ]
     }
