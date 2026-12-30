@@ -13,6 +13,7 @@ final class MSECaptureStore {
     private struct PartialPayload {
         let expectedParts: Int
         let kind: String
+        let bufferID: String
         let sequence: Int
         let startTime: Double
         let duration: Double
@@ -38,9 +39,13 @@ final class MSECaptureStore {
     private var partials: [String: PartialPayload] = [:]
     private var initializationFiles: [String: URL] = [:]
     private var currentInitializationName: String?
+    private var activeBufferID: String?
     private var initializationGeneration = 0
     private var discontinuityPending = false
     private var segments: [Segment] = []
+    // Keep superseded media files briefly: AVPlayer may still request a segment
+    // from the previous live-playlist snapshot while the new source warms up.
+    private var retiredSegments: [Segment] = []
     private var subtitleTracks: [String: WebsiteSubtitleTrack] = [:]
     private var subtitleRevisions: [String: Int] = [:]
     private var subtitleFileSignatures: [String: String] = [:]
@@ -77,6 +82,8 @@ final class MSECaptureStore {
               let kind = body["payloadKind"] as? String,
               kind == "init" || kind == "segment",
               let payloadID = body["payloadID"] as? String,
+              let bufferID = body["bufferID"] as? String,
+              !bufferID.isEmpty,
               let part = body["part"] as? Int,
               let parts = body["parts"] as? Int,
               parts > 0, parts <= 44, part >= 0, part < parts,
@@ -93,10 +100,22 @@ final class MSECaptureStore {
                 .filter { !$0.isEmpty }
             if !parsed.isEmpty { sourceCodecs = parsed }
         }
+        // Old SourceBuffers can finish posting chunks after the page has swapped
+        // its MediaSource. Never let those late fragments enter the new generation.
+        if kind == "segment", let activeBufferID, activeBufferID != bufferID {
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_stale_source_payload_ignored", fields: [
+                "activeBufferID": activeBufferID,
+                "bufferID": bufferID,
+                "payloadID": payloadID
+            ])
+            return
+        }
         let sequence = body["sequence"] as? Int ?? 0
         let duration = body["duration"] as? Double ?? 0
         let startTime = body["startTime"] as? Double ?? (segments.last.map { $0.startTime + $0.duration } ?? 0)
-        let key = "\(kind)|\(payloadID)"
+        // Sequence numbers restart for each SourceBuffer, so bufferID is part of
+        // the key. Without it, two live payloads with the same sequence can collide.
+        let key = "\(kind)|\(bufferID)|\(payloadID)"
         if partials[key] == nil && partials.count >= 8 {
             partials.removeAll()
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_partial_payloads_cleared", fields: [
@@ -104,10 +123,12 @@ final class MSECaptureStore {
             ])
         }
         var partial = partials[key] ?? PartialPayload(
-            expectedParts: parts, kind: kind, sequence: sequence,
+            expectedParts: parts, kind: kind, bufferID: bufferID, sequence: sequence,
             startTime: startTime, duration: duration
         )
-        guard partial.expectedParts == parts, partial.kind == kind else {
+        guard partial.expectedParts == parts,
+              partial.kind == kind,
+              partial.bufferID == bufferID else {
             partials[key] = nil
             return
         }
@@ -128,9 +149,15 @@ final class MSECaptureStore {
         }
 
         if kind == "init" {
-            acceptInitialization(combined)
+            acceptInitialization(combined, bufferID: bufferID)
         } else {
-            acceptSegment(combined, sequence: sequence, startTime: partial.startTime, duration: duration)
+            acceptSegment(
+                combined,
+                bufferID: bufferID,
+                sequence: sequence,
+                startTime: partial.startTime,
+                duration: duration
+            )
         }
     }
 
@@ -221,7 +248,7 @@ final class MSECaptureStore {
         )
     }
 
-    private func acceptInitialization(_ data: Data) {
+    private func acceptInitialization(_ data: Data, bufferID: String) {
         guard Self.containsBox("ftyp", in: data),
               Self.containsBox("moov", in: data) else {
             reject("initialization_missing_ftyp_or_moov")
@@ -237,14 +264,39 @@ final class MSECaptureStore {
         let file = directory.appendingPathComponent(fileName)
         do {
             try data.write(to: file, options: .atomic)
-            if !segments.isEmpty { discontinuityPending = true }
+
+            let previousBufferID = activeBufferID
+            let previousInitializationName = currentInitializationName
+            let previousSegmentCount = segments.count
+            if previousInitializationName != nil {
+                // A new init segment defines a new decode/timestamp domain. Retire
+                // the old files for in-flight TV requests, but do not expose their
+                // media segments in the replacement HLS timeline.
+                retiredSegments.append(contentsOf: segments)
+                segments.removeAll(keepingCapacity: true)
+                discontinuityPending = true
+                partials = partials.filter { $0.value.bufferID == bufferID }
+                trimRetainedSegments()
+                AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_generation_switched", fields: [
+                    "previousBufferID": previousBufferID ?? "none",
+                    "bufferID": bufferID,
+                    "previousInitialization": previousInitializationName ?? "none",
+                    "initialization": fileName,
+                    "retiredSegments": String(previousSegmentCount),
+                    "retainedOldSegments": String(retiredSegments.count)
+                ])
+            }
+            activeBufferID = bufferID
             initializationFiles[fileName] = file
             currentInitializationName = fileName
+            pruneUnusedInitializationFiles()
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_accepted", fields: [
                 "bytes": String(data.count),
                 "generation": String(initializationGeneration),
+                "bufferID": bufferID,
                 "file": fileName,
-                "afterExistingSegments": String(!segments.isEmpty)
+                "previousBufferID": previousBufferID ?? "none",
+                "afterExistingSegments": String(previousSegmentCount > 0)
             ])
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_layout", fields:
                 Self.initializationLayout(data))
@@ -253,7 +305,7 @@ final class MSECaptureStore {
             reject("initialization_write_failed")
         }
     }
-    private func acceptSegment(_ data: Data, sequence: Int, startTime: Double, duration: Double) {
+    private func acceptSegment(_ data: Data, bufferID: String, sequence: Int, startTime: Double, duration: Double) {
         guard Self.containsBox("moof", in: data),
               Self.containsBox("mdat", in: data) else {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_rejected", fields: [
@@ -274,9 +326,12 @@ final class MSECaptureStore {
             return
         }
         guard let initializationName = currentInitializationName,
-              initializationFiles[initializationName] != nil else {
+              initializationFiles[initializationName] != nil,
+              activeBufferID == bufferID else {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_rejected", fields: [
-                "reason": "segment_arrived_without_initialization"
+                "reason": activeBufferID == bufferID ? "segment_arrived_without_initialization" : "stale_source_buffer",
+                "bufferID": bufferID,
+                "activeBufferID": activeBufferID ?? "none"
             ])
             return
         }
@@ -301,25 +356,19 @@ final class MSECaptureStore {
                 discontinuityBefore: discontinuity
             ))
             discontinuityPending = false
-            // AirPlay clients may still be downloading a segment from a playlist that
-            // was served several refreshes ago. Keep a much wider on-disk grace window
-            // than the 24 entries exposed in the current live playlist.
-            var retainedBytes = segments.reduce(Int64(0)) { $0 + Int64($1.bytes) }
-            let maximumRetainedBytes: Int64 = 256 * 1024 * 1024
-            while segments.count > 96 || retainedBytes > maximumRetainedBytes {
-                let old = segments.removeFirst()
-                retainedBytes -= Int64(old.bytes)
-                try? FileManager.default.removeItem(at: old.fileURL)
-            }
+            // Keep recent segments from prior generations for TV requests already in flight.
+            trimRetainedSegments()
             pruneUnusedInitializationFiles()
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_accepted", fields: [
                 "sequence": String(nextSequence),
+                "bufferID": bufferID,
                 "bytes": String(data.count),
                 "startTime": String(format: "%.3f", safeStart),
                 "endTime": String(format: "%.3f", safeStart + duration),
                 "duration": String(format: "%.3f", duration),
                 "windowSegments": String(segments.count),
-                "retainedBytes": String(retainedBytes),
+                "retainedSegments": String(segments.count + retiredSegments.count),
+                "retainedBytes": String((segments + retiredSegments).reduce(Int64(0)) { $0 + Int64($1.bytes) }),
                 "initialization": initializationName,
                 "discontinuityBefore": String(discontinuity)
             ])
@@ -333,8 +382,28 @@ final class MSECaptureStore {
             reject("segment_write_failed")
         }
     }
+    private func trimRetainedSegments() {
+        let maximumRetainedCount = 96
+        let maximumRetainedBytes: Int64 = 256 * 1024 * 1024
+        func retainedByteCount() -> Int64 {
+            (segments + retiredSegments).reduce(Int64(0)) { $0 + Int64($1.bytes) }
+        }
+        while segments.count + retiredSegments.count > maximumRetainedCount ||
+              retainedByteCount() > maximumRetainedBytes {
+            let old: Segment
+            if !retiredSegments.isEmpty {
+                old = retiredSegments.removeFirst()
+            } else if segments.count > 1 {
+                old = segments.removeFirst()
+            } else {
+                break
+            }
+            try? FileManager.default.removeItem(at: old.fileURL)
+        }
+    }
+
     private func pruneUnusedInitializationFiles() {
-        var required = Set(segments.map(\.initializationName))
+        var required = Set((segments + retiredSegments).map(\.initializationName))
         if let currentInitializationName { required.insert(currentInitializationName) }
         for name in Array(initializationFiles.keys) where !required.contains(name) {
             if let file = initializationFiles[name] { try? FileManager.default.removeItem(at: file) }

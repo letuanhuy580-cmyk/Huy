@@ -842,6 +842,7 @@ final class BrowserViewController: UIViewController {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_handoff", fields: [
                 "captureID": captureID,
                 "bufferID": body["bufferID"] as? String ?? "unknown",
+                "replacedBufferIDs": body["replacedBufferIDs"] as? String ?? "none",
                 "mime": body["mime"] as? String ?? "unknown",
                 "sourceURL": body["sourceURL"] as? String ?? "unknown",
                 "currentTime": String(describing: body["currentTime"] ?? "unknown")

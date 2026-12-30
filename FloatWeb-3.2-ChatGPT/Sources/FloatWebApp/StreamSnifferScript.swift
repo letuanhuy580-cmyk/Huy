@@ -523,12 +523,28 @@ enum StreamSnifferScript {
         return false;
       }
 
+      const replacedBufferIDs = Array.from(session.infos)
+        .filter(previous => previous && previous !== info)
+        .map(previous => previous.id);
+      // Only the SourceBuffer currently attached to the video element belongs to
+      // this relay generation. Detach old buffers so their late append callbacks
+      // cannot interleave fragments with the replacement timeline.
+      session.infos.forEach(previous => {
+        if (!previous || previous === info) return;
+        if (previous.captureID === session.captureID) previous.captureID = null;
+        previous.pendingMediaBytes = new Uint8Array(0);
+        previous.pendingMediaDuration = 0;
+        previous.pendingMediaSequence = 0;
+        previous.pendingMediaStartTime = 0;
+      });
+      session.infos.clear();
       info.captureID = session.captureID;
       info.initSent = false;
       session.infos.add(info);
       post({
         type: "mse_capture_continue", captureID: session.captureID,
-        bufferID: info.id, mime, sourceURL: mediaSourceURL(mediaSource),
+        bufferID: info.id, replacedBufferIDs: replacedBufferIDs.join(","),
+        mime, sourceURL: mediaSourceURL(mediaSource),
         currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0
       });
       if (info.initData) {
