@@ -37,7 +37,7 @@ final class CastViewController: UIViewController {
     init(stream: CastStream, startTime: Double) {
         self.stream = stream
         self.resumeAt = startTime.isFinite ? max(startTime, 0) : 0
-        self.activeMSEInitializationName = Self.initializationMapName(in: stream.playlistText)
+        self.activeMSEInitializationName = Self.initializationMapName(in: stream.playlistText ?? "")
         super.init(nibName: nil, bundle: nil)
     }
 
