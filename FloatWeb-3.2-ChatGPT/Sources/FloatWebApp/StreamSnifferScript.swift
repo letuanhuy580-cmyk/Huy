@@ -1,7 +1,7 @@
 import Foundation
 
-/// Observes player streams and preserves the page's original MSE append calls unchanged.
-/// A bounded in-memory ring of unencrypted muxed fMP4 fragments supports explicit user-triggered AirPlay.
+/// Watches what the page's player downloads so the native cast screen can open the same stream.
+/// Read-only: requests, responses and media elements are passed through unchanged.
 enum StreamSnifferScript {
     static let messageName = "floatwebStream"
 
@@ -327,6 +327,10 @@ enum StreamSnifferScript {
           appendSequence: 0,
           pendingMediaBytes: new Uint8Array(0),
           pendingMediaDuration: 0,
+          pendingMediaSequence: 0,
+          pendingMediaStartTime: 0,
+          recentSegments: [],
+          recentSegmentBytes: 0,
           lastBufferedEnd: bufferedEnd(buffer.buffered)
         };
         sourceBufferInfo.set(buffer, info);
@@ -371,12 +375,19 @@ enum StreamSnifferScript {
                 }
               }
 
-              if (!state || !state.captureID || !bytes || !bytes.length) {
+              if (!state || !bytes || !bytes.length) {
                 return originalAppend.apply(this, arguments);
               }
 
+              // Keep a bounded copy of complete fMP4 appends before the AirPlay button is
+              // tapped. MSE may already have tens of seconds buffered, with no new append
+              // arriving until much later; the relay needs those existing fragments.
               const sequence = ++state.appendSequence;
               const before = bufferedEnd(this.buffered);
+              if (state.pendingMediaBytes.length === 0) {
+                state.pendingMediaSequence = sequence;
+                state.pendingMediaStartTime = before;
+              }
               const handler = () => {
                 const after = bufferedEnd(this.buffered);
                 const duration = Math.max(0, after - before);
@@ -384,14 +395,18 @@ enum StreamSnifferScript {
                 state.pendingMediaBytes = concatBytes(state.pendingMediaBytes, media);
                 state.pendingMediaDuration += duration;
                 if (state.pendingMediaBytes.length > 8 * 1024 * 1024) {
-                  post({
-                    type: "mse_capture_fragment_skipped",
-                    captureID: state.captureID,
-                    reason: "incomplete_fragment_buffer_limit",
-                    bytes: state.pendingMediaBytes.length
-                  });
+                  if (state.captureID) {
+                    post({
+                      type: "mse_capture_fragment_skipped",
+                      captureID: state.captureID,
+                      reason: "incomplete_fragment_buffer_limit",
+                      bytes: state.pendingMediaBytes.length
+                    });
+                  }
                   state.pendingMediaBytes = new Uint8Array(0);
                   state.pendingMediaDuration = 0;
+                  state.pendingMediaSequence = 0;
+                  state.pendingMediaStartTime = after;
                   return;
                 }
                 const parsed = parseTopBoxes(state.pendingMediaBytes);
@@ -412,7 +427,34 @@ enum StreamSnifferScript {
                     offset += box.bytes.length;
                   });
                   if (hasBox(completedBytes, "moof") && hasBox(completedBytes, "mdat")) {
-                    postPayload("segment", state, sequence, completedBytes, state.pendingMediaDuration);
+                    const segmentSequence = state.pendingMediaSequence || sequence;
+                    const segmentDuration = state.pendingMediaDuration;
+                    const segmentStartTime = state.pendingMediaStartTime;
+                    if (completedBytes.length <= 4 * 1024 * 1024) {
+                      const cachedSegment = {
+                        sequence: segmentSequence,
+                        startTime: segmentStartTime,
+                        duration: segmentDuration,
+                        bytes: completedBytes
+                      };
+                      state.recentSegments.push(cachedSegment);
+                      state.recentSegmentBytes += completedBytes.length;
+                      while (state.recentSegments.length > 128 ||
+                             state.recentSegmentBytes > 32 * 1024 * 1024) {
+                        const discarded = state.recentSegments.shift();
+                        if (discarded) state.recentSegmentBytes -= discarded.bytes.length;
+                      }
+                      if (state.captureID) {
+                        postPayload("segment", state, segmentSequence, completedBytes, segmentDuration);
+                      }
+                    } else if (state.captureID) {
+                      post({
+                        type: "mse_capture_fragment_skipped",
+                        captureID: state.captureID,
+                        reason: "fragment_over_4mb",
+                        bytes: completedBytes.length
+                      });
+                    }
                   }
                   const remainingBoxes = parsed.boxes.slice(lastMediaEnd + 1);
                   const remainingSize = remainingBoxes.reduce((sum, box) => sum + box.bytes.length, 0);
@@ -426,6 +468,8 @@ enum StreamSnifferScript {
                   remainder.set(tail, offset);
                   state.pendingMediaBytes = remainder;
                   state.pendingMediaDuration = 0;
+                  state.pendingMediaSequence = remainder.length ? sequence : 0;
+                  state.pendingMediaStartTime = after;
                 }
               };
               this.addEventListener("updateend", handler, { once: true });
@@ -485,7 +529,6 @@ enum StreamSnifferScript {
       const captureID = "mse-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
       info.captureID = captureID;
       activeMSECaptures.set(captureID, info);
-      info.appendSequence = 0;
       video.addEventListener("ended", () => {
         if (activeMSECaptures.get(captureID) === info) {
           post({ type: "mse_capture_end", captureID: captureID });
@@ -494,15 +537,35 @@ enum StreamSnifferScript {
       }, { once: true });
       info.initSent = false;
       info.lastBufferedEnd = bufferedEnd(buffer.buffered);
+      const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      let selectedSegments = info.recentSegments.slice();
+      if (selectedSegments.length) {
+        let startIndex = selectedSegments.findIndex(segment =>
+          currentTime >= segment.startTime &&
+          currentTime <= segment.startTime + segment.duration
+        );
+        if (startIndex < 0) {
+          startIndex = selectedSegments.findIndex(segment => segment.startTime >= currentTime);
+        }
+        if (startIndex < 0) startIndex = Math.max(0, selectedSegments.length - 12);
+        const windowStart = Math.max(0, startIndex - 1);
+        selectedSegments = selectedSegments.slice(windowStart, Math.min(selectedSegments.length, startIndex + 12));
+      }
       post({
         type: "mse_capture_start", captureID, bufferID: info.id, mime,
-        currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
-        duration: Number.isFinite(video.duration) ? video.duration : 0
+        currentTime,
+        duration: Number.isFinite(video.duration) ? video.duration : 0,
+        cachedSegments: selectedSegments.length,
+        cachedBytes: selectedSegments.reduce((sum, segment) => sum + segment.bytes.length, 0),
+        startBufferTime: selectedSegments[0] ? selectedSegments[0].startTime : "none"
       });
       if (info.initData) {
         postPayload("init", info, 0, info.initData);
         info.initSent = true;
       }
+      selectedSegments.forEach(segment => {
+        postPayload("segment", info, segment.sequence, segment.bytes, segment.duration);
+      });
       return captureID;
     } catch (_) {
       return "";
