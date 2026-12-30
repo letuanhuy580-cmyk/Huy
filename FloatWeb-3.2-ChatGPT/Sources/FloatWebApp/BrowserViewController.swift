@@ -34,6 +34,7 @@ final class BrowserViewController: UIViewController {
     private var mseCaptureStores: [String: MSECaptureStore] = [:]
     private var pendingMSECast: PendingMSECast?
     private var activeMSECaptureID: String?
+    private weak var activeMSECaptureWebView: WKWebView?
 
     private let backgroundGradient = CAGradientLayer()
     private let topRow = UIStackView()
@@ -804,6 +805,36 @@ final class BrowserViewController: UIViewController {
             maybePresentPendingMSECast(for: captureID)
             return
 
+        case "mse_capture_continue":
+            guard let captureID = body["captureID"] as? String,
+                  captureID == activeMSECaptureID,
+                  activeMSECaptureWebView === webView,
+                  castController != nil,
+                  mseCaptureStores[captureID] != nil else {
+                AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_handoff_ignored", fields: [
+                    "reason": "no_matching_active_cast_session",
+                    "captureID": body["captureID"] as? String ?? "unknown"
+                ])
+                return
+            }
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_handoff", fields: [
+                "captureID": captureID,
+                "bufferID": body["bufferID"] as? String ?? "unknown",
+                "mime": body["mime"] as? String ?? "unknown",
+                "sourceURL": body["sourceURL"] as? String ?? "unknown",
+                "currentTime": String(describing: body["currentTime"] ?? "unknown")
+            ])
+            return
+
+        case "mse_capture_continue_rejected":
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_handoff_rejected", fields: [
+                "captureID": body["captureID"] as? String ?? "unknown",
+                "reason": body["reason"] as? String ?? "unsupported",
+                "mime": body["mime"] as? String ?? "unknown",
+                "marker": body["marker"] as? String ?? "none"
+            ])
+            return
+
         case "mse_payload":
             guard let captureID = body["captureID"] as? String,
                   let store = mseCaptureStores[captureID] else { return }
@@ -1036,6 +1067,7 @@ final class BrowserViewController: UIViewController {
             localFiles: content.files
         )
         activeMSECaptureID = captureID
+        activeMSECaptureWebView = pending.webView
         AirPlayDiagnostics.shared.record(event: "cast.mse_local_hls_ready", fields: [
             "page": pending.pageURL.host ?? "unknown",
             "segments": String(content.files.count - 1),
@@ -1094,6 +1126,7 @@ final class BrowserViewController: UIViewController {
                 }
                 if self?.activeMSECaptureID == mseCaptureID {
                     self?.activeMSECaptureID = nil
+                    self?.activeMSECaptureWebView = nil
                 }
                 self?.mseCaptureStores[mseCaptureID] = nil
                 if self?.pendingMSECast?.captureID == mseCaptureID {

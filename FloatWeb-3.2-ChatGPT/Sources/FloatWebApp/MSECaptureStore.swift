@@ -22,6 +22,8 @@ final class MSECaptureStore {
         let fileName: String
         let fileURL: URL
         let bytes: Int
+        let initializationName: String
+        let discontinuityBefore: Bool
     }
 
     let captureID: String
@@ -30,7 +32,10 @@ final class MSECaptureStore {
 
     private let directory: URL
     private var partials: [String: PartialPayload] = [:]
-    private var initializationFile: URL?
+    private var initializationFiles: [String: URL] = [:]
+    private var currentInitializationName: String?
+    private var initializationGeneration = 0
+    private var discontinuityPending = false
     private var segments: [Segment] = []
     private var nextSequence = 0
     private var rejected = false
@@ -142,16 +147,23 @@ final class MSECaptureStore {
             return
         }
         if let marker = Self.protectedInitializationMarker(in: data) {
-            reject("protected_initialization_\(marker)")
+            reject("protected_initialization_\\(marker)")
             return
         }
 
-        let file = directory.appendingPathComponent("mse-init.mp4")
+        initializationGeneration += 1
+        let fileName = String(format: "mse-init-%03d.mp4", initializationGeneration)
+        let file = directory.appendingPathComponent(fileName)
         do {
             try data.write(to: file, options: .atomic)
-            initializationFile = file
+            if !segments.isEmpty { discontinuityPending = true }
+            initializationFiles[fileName] = file
+            currentInitializationName = fileName
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_accepted", fields: [
-                "bytes": String(data.count)
+                "bytes": String(data.count),
+                "generation": String(initializationGeneration),
+                "file": fileName,
+                "afterExistingSegments": String(!segments.isEmpty)
             ])
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_init_layout", fields:
                 Self.initializationLayout(data))
@@ -171,7 +183,7 @@ final class MSECaptureStore {
             return
         }
         if let marker = Self.protectedFragmentMarker(in: data) {
-            reject("protected_fragment_\(marker)")
+            reject("protected_fragment_\\(marker)")
             return
         }
         guard duration.isFinite, duration >= 0.15, duration <= 30 else {
@@ -181,30 +193,44 @@ final class MSECaptureStore {
             ])
             return
         }
+        guard let initializationName = currentInitializationName,
+              initializationFiles[initializationName] != nil else {
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_rejected", fields: [
+                "reason": "segment_arrived_without_initialization"
+            ])
+            return
+        }
 
         nextSequence = max(nextSequence + 1, sequence)
         let fileName = String(format: "mse-%06d.m4s", nextSequence)
         let file = directory.appendingPathComponent(fileName)
         do {
             try data.write(to: file, options: .atomic)
+            let discontinuity = discontinuityPending
             segments.append(Segment(
                 sequence: nextSequence,
                 duration: duration,
                 fileName: fileName,
                 fileURL: file,
-                bytes: data.count
+                bytes: data.count,
+                initializationName: initializationName,
+                discontinuityBefore: discontinuity
             ))
+            discontinuityPending = false
             // Retain a rolling window. The TV only needs the current live window; old bytes
             // are not accumulated for the full length of a long movie.
             while segments.count > 32 {
                 let old = segments.removeFirst()
                 try? FileManager.default.removeItem(at: old.fileURL)
             }
+            pruneUnusedInitializationFiles()
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_accepted", fields: [
                 "sequence": String(nextSequence),
                 "bytes": String(data.count),
                 "duration": String(format: "%.3f", duration),
-                "windowSegments": String(segments.count)
+                "windowSegments": String(segments.count),
+                "initialization": initializationName,
+                "discontinuityBefore": String(discontinuity)
             ])
             if fragmentLayoutLogCount < 8 {
                 fragmentLayoutLogCount += 1
@@ -217,44 +243,68 @@ final class MSECaptureStore {
         }
     }
 
-    private func makeSnapshot(deduplicate: Bool) -> MSELocalHLSContent? {
-        guard let initializationFile, !segments.isEmpty else { return nil }
-        let current = Array(segments.suffix(12))
-        guard !current.isEmpty else { return nil }
+    private func pruneUnusedInitializationFiles() {
+        var required = Set(segments.map(\\.initializationName))
+        if let currentInitializationName { required.insert(currentInitializationName) }
+        for name in Array(initializationFiles.keys) where !required.contains(name) {
+            if let file = initializationFiles[name] { try? FileManager.default.removeItem(at: file) }
+            initializationFiles[name] = nil
+        }
+    }
 
-        let targetDuration = max(1, Int(ceil(current.map(\.duration).max() ?? 1)))
+    private func makeSnapshot(deduplicate: Bool) -> MSELocalHLSContent? {
+        guard !segments.isEmpty else { return nil }
+        let current = Array(segments.suffix(12))
+        guard let first = current.first,
+              let firstMapURL = initializationFiles[first.initializationName] else { return nil }
+
+        let targetDuration = max(1, Int(ceil(current.map(\\.duration).max() ?? 1)))
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
-            // Apple’s live HLS authoring guidance requires at least six media segments.
-            // Wait for a complete six-segment window before exposing the relay to AVPlayer.
+            // Keep a useful live window before exposing it to AVPlayer.
             guard current.count >= 6,
                   totalDuration >= Double(targetDuration * 3) else { return nil }
         }
         var playlist = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
-            // This is a rolling capture of MSE fragments, not a native live encoder.
-            // Start at the oldest captured fragment so AVPlayer decodes its references
-            // in order instead of jumping to the live edge and potentially skipping a GOP.
+            // Begin at the oldest captured segment so decode references remain ordered.
             "#EXT-X-START:TIME-OFFSET=0.0",
-            "#EXT-X-TARGETDURATION:\(targetDuration)",
-            "#EXT-X-MEDIA-SEQUENCE:\(current[0].sequence)",
-            "#EXT-X-MAP:URI=\"mse-init.mp4\""
+            "#EXT-X-TARGETDURATION:\\(targetDuration)",
+            "#EXT-X-MEDIA-SEQUENCE:\\(first.sequence)",
+            "#EXT-X-MAP:URI=\\\"\\(first.initializationName)\\\""
         ]
-        var files: [String: URL] = ["mse-init.mp4": initializationFile]
-        for segment in current {
+        var files: [String: URL] = [first.initializationName: firstMapURL]
+        var currentMapName = first.initializationName
+        for (index, segment) in current.enumerated() {
+            if index > 0 {
+                if segment.discontinuityBefore {
+                    playlist.append("#EXT-X-DISCONTINUITY")
+                }
+                if segment.initializationName != currentMapName {
+                    if !segment.discontinuityBefore {
+                        playlist.append("#EXT-X-DISCONTINUITY")
+                    }
+                    guard let mapURL = initializationFiles[segment.initializationName] else { return nil }
+                    playlist.append("#EXT-X-MAP:URI=\\\"\\(segment.initializationName)\\\"")
+                    files[segment.initializationName] = mapURL
+                    currentMapName = segment.initializationName
+                }
+            }
             playlist.append(String(format: "#EXTINF:%.3f,", locale: Locale(identifier: "en_US_POSIX"), segment.duration))
             playlist.append(segment.fileName)
             files[segment.fileName] = segment.fileURL
         }
         let signature = (finished ? "end|" : "live|") +
-            current.map { "\($0.sequence):\($0.bytes)" }.joined(separator: ",")
+            current.map {
+                "\\($0.sequence):\\($0.bytes):\\($0.initializationName):\\($0.discontinuityBefore)"
+            }.joined(separator: ",")
         if finished { playlist.append("#EXT-X-ENDLIST") }
         if deduplicate {
             guard signature != lastSnapshotSignature else { return nil }
             lastSnapshotSignature = signature
         }
-        return MSELocalHLSContent(playlistText: playlist.joined(separator: "\n") + "\n", files: files)
+        return MSELocalHLSContent(playlistText: playlist.joined(separator: "\\n") + "\\n", files: files)
     }
 
     private func publishSnapshot() {

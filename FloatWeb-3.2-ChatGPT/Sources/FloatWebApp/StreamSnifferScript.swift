@@ -168,6 +168,7 @@ enum StreamSnifferScript {
         if (object && typeof object.addSourceBuffer === "function" && object.sourceBuffers) {
           mediaSourcesByURL.set(url, object);
           if (mediaSourcesByURL.size > 40) mediaSourcesByURL.delete(mediaSourcesByURL.keys().next().value);
+          try { queueMicrotask(() => maybeAttachActiveCaptureToMediaSource(object)); } catch (_) {}
         }
         if (typeof Blob !== "undefined" && object instanceof Blob &&
             object.size > 7 && object.size <= maxText &&
@@ -331,6 +332,110 @@ enum StreamSnifferScript {
     }
   };
 
+  // Continue the explicitly user-authorized relay if the same video element
+  // replaces its ManagedMediaSource/MediaSource during playback.
+  const mediaSourceURL = mediaSource => {
+    try {
+      for (const [url, candidate] of mediaSourcesByURL.entries()) {
+        if (candidate === mediaSource) return url;
+      }
+    } catch (_) {}
+    return "";
+  };
+  const mediaSourceForVideo = video => {
+    try {
+      if (video && video.srcObject && video.srcObject.sourceBuffers) return video.srcObject;
+      const address = video ? (video.currentSrc || video.src || "") : "";
+      return address ? (mediaSourcesByURL.get(address) || null) : null;
+    } catch (_) { return null; }
+  };
+  const cachedSegmentsNearCurrentTime = (info, video) => {
+    let selected = info.recentSegments.slice();
+    if (!selected.length) return selected;
+    const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    let startIndex = selected.findIndex(segment =>
+      currentTime >= segment.startTime && currentTime <= segment.startTime + segment.duration
+    );
+    if (startIndex < 0) {
+      startIndex = selected.findIndex(segment => segment.startTime >= currentTime);
+    }
+    if (startIndex < 0) startIndex = Math.max(0, selected.length - 12);
+    const windowStart = Math.max(0, startIndex - 1);
+    return selected.slice(windowStart, Math.min(selected.length, startIndex + 12));
+  };
+  const maybeAttachActiveCaptureToMediaSource = mediaSource => {
+    try {
+      const buffers = Array.from(mediaSource && mediaSource.sourceBuffers ? mediaSource.sourceBuffers : []);
+      if (buffers.length !== 1) return false;
+      const buffer = buffers[0];
+      const info = sourceBufferInfo.get(buffer);
+      if (!info || info.captureID) return false;
+      const session = Array.from(activeMSECaptures.values()).find(candidate =>
+        candidate && candidate.video && candidate.video.isConnected &&
+        mediaSourceForVideo(candidate.video) === mediaSource
+      );
+      if (!session || session.infos.has(info)) return false;
+
+      const video = session.video;
+      const mime = String(info.mime || "");
+      const hasVideoCodec = /(?:avc1|avc3|hvc1|hev1|vp09|av01)/i.test(mime);
+      const hasAudioCodec = /(?:mp4a|ac-3|ec-3|opus)/i.test(mime);
+      if (!/^video\\/mp4/i.test(mime) || !hasVideoCodec || !hasAudioCodec) {
+        post({
+          type: "mse_capture_continue_rejected", captureID: session.captureID,
+          bufferID: info.id, reason: "replacement_source_not_one_muxed_video_mp4",
+          mime, sourceURL: mediaSourceURL(mediaSource)
+        });
+        return false;
+      }
+      if (video.mediaKeys) {
+        post({
+          type: "mse_capture_continue_rejected", captureID: session.captureID,
+          bufferID: info.id, reason: "encrypted_media_keys_present",
+          sourceURL: mediaSourceURL(mediaSource)
+        });
+        return false;
+      }
+      const protectedMarker = info.initData
+        ? protectedInitializationMarker(info.initData) : "";
+      if (protectedMarker) {
+        post({
+          type: "mse_capture_continue_rejected", captureID: session.captureID,
+          bufferID: info.id, reason: "protected_initialization",
+          marker: protectedMarker, sourceURL: mediaSourceURL(mediaSource)
+        });
+        return false;
+      }
+
+      info.captureID = session.captureID;
+      info.initSent = false;
+      session.infos.add(info);
+      post({
+        type: "mse_capture_continue", captureID: session.captureID,
+        bufferID: info.id, mime, sourceURL: mediaSourceURL(mediaSource),
+        currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0
+      });
+      if (info.initData) {
+        postPayload("init", info, 0, info.initData);
+        info.initSent = true;
+      }
+      cachedSegmentsNearCurrentTime(info, video).forEach(segment => {
+        postPayload("segment", info, segment.sequence, segment.bytes, segment.duration);
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  const scheduleActiveCaptureAttachment = video => {
+    try {
+      queueMicrotask(() => {
+        const mediaSource = mediaSourceForVideo(video);
+        if (mediaSource) maybeAttachActiveCaptureToMediaSource(mediaSource);
+      });
+    } catch (_) {}
+  };
+
   const traceMediaSource = Constructor => {
     try {
       if (!Constructor || !Constructor.prototype) return;
@@ -360,6 +465,7 @@ enum StreamSnifferScript {
           lastBufferedEnd: bufferedEnd(buffer.buffered)
         };
         sourceBufferInfo.set(buffer, info);
+        try { queueMicrotask(() => maybeAttachActiveCaptureToMediaSource(this)); } catch (_) {}
         try {
           post({ type: "mse", kind: "source_buffer", mime });
           const bufferPrototype = Object.getPrototypeOf(buffer);
@@ -558,9 +664,10 @@ enum StreamSnifferScript {
 
       const captureID = "mse-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
       info.captureID = captureID;
-      activeMSECaptures.set(captureID, info);
+      const session = { captureID, video, infos: new Set([info]) };
+      activeMSECaptures.set(captureID, session);
       video.addEventListener("ended", () => {
-        if (activeMSECaptures.get(captureID) === info) {
+        if (activeMSECaptures.get(captureID) === session) {
           post({ type: "mse_capture_end", captureID: captureID });
           stopMSECapture(captureID);
         }
@@ -603,18 +710,30 @@ enum StreamSnifferScript {
   };
   window.__floatWebStartMSECapture = startMSECapture;
   const stopMSECapture = captureID => {
-    const info = activeMSECaptures.get(String(captureID || ""));
-    if (!info) return false;
-    info.captureID = null;
-    info.pendingMediaBytes = new Uint8Array(0);
-    info.pendingMediaDuration = 0;
-    activeMSECaptures.delete(String(captureID));
+    const id = String(captureID || "");
+    const session = activeMSECaptures.get(id);
+    if (!session) return false;
+    session.infos.forEach(info => {
+      if (info.captureID === id) info.captureID = null;
+      info.pendingMediaBytes = new Uint8Array(0);
+      info.pendingMediaDuration = 0;
+      info.pendingMediaSequence = 0;
+    });
+    activeMSECaptures.delete(id);
     return true;
   };
   window.__floatWebStopMSECapture = stopMSECapture;
 
   traceMediaSource(window.MediaSource);
   traceMediaSource(window.ManagedMediaSource);
+
+  const inspectActiveMSEVideoSource = event => {
+    const video = event.target;
+    if (!(video instanceof HTMLVideoElement)) return;
+    scheduleActiveCaptureAttachment(video);
+  };
+  document.addEventListener("loadstart", inspectActiveMSEVideoSource, true);
+  document.addEventListener("loadedmetadata", inspectActiveMSEVideoSource, true);
 
   document.addEventListener("loadedmetadata", event => {
     try {
