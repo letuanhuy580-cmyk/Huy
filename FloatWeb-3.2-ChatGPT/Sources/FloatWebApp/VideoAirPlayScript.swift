@@ -286,7 +286,9 @@ enum VideoAirPlayScript {
         report("page.video_airplay.mse_capture_unavailable", video, {
           trustedGesture: trusted,
           userActivation: activation,
-          reason: "no_supported_unencrypted_muxed_fmp4_source_buffer"
+          reason: "no_supported_unencrypted_muxed_fmp4_source_buffer",
+          pageRemotePlaybackDisabled: !remotePolicy.allowed,
+          remotePolicyReason: remotePolicy.reason
         });
         if (label) label.textContent = "Không hỗ trợ";
         return;
@@ -294,7 +296,9 @@ enum VideoAirPlayScript {
       report("page.video_airplay.mse_capture_started", video, {
         captureID: captureID,
         trustedGesture: trusted,
-        userActivation: activation
+        userActivation: activation,
+        pageRemotePlaybackDisabled: !remotePolicy.allowed,
+        pagePolicyIgnoredForLocalRelay: true
       });
       requestNativeCast(video, source, captureID);
       if (label) label.textContent = "Đang nối TV";
