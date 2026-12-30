@@ -29,6 +29,7 @@ final class BrowserViewController: UIViewController {
     private var remoteCommandsInstalled = false
     private var isEditingAddress = false
     private var observations: [NSKeyValueObservation] = []
+    private var pendingAutoPiPWorkItem: DispatchWorkItem?
     private let streamRegistry = StreamRegistry()
     private var castController: CastViewController?
     private var mseCaptureStores: [String: MSECaptureStore] = [:]
@@ -1364,19 +1365,38 @@ final class BrowserViewController: UIViewController {
     private func configureLifecycleObservers() {
         NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(audioSessionInterrupted(_:)), name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
     }
 
     @objc private func appWillResignActive() {
         persistCurrentPage()
-        if autoPiPEnabled, let webView = activeTab?.webView {
-            requestPictureInPicture(in: webView, reason: "app_will_resign_active", showNotice: false)
+        pendingAutoPiPWorkItem?.cancel()
+        guard autoPiPEnabled else { return }
+
+        // The AirPlay route picker also causes willResignActive. Delay PiP briefly
+        // and request it only if iOS really moved this app to the background.
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.autoPiPEnabled,
+                  UIApplication.shared.applicationState == .background,
+                  let webView = self.activeTab?.webView else { return }
+            self.requestPictureInPicture(
+                in: webView, reason: "app_backgrounded", showNotice: false
+            )
         }
-        // Không gọi stopLoading(), pause media hay remove WKWebView ở đây.
-        // PiP is requested from the active page; iOS/WebKit decides whether it can start.
+        pendingAutoPiPWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+        // Do not stop loading, pause media or remove WKWebView here.
+    }
+
+    @objc private func appDidEnterBackground() {
+        persistCurrentPage()
     }
 
     @objc private func appDidBecomeActive() {
+        pendingAutoPiPWorkItem?.cancel()
+        pendingAutoPiPWorkItem = nil
         if let tab = activeTab { activate(tab) }
     }
 

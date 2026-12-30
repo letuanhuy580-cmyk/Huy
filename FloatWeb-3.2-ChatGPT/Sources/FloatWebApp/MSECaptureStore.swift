@@ -357,7 +357,9 @@ final class MSECaptureStore {
 
         // Round upward rather than to nearest: observed SourceBuffer appends are
         // commonly 2.005s, and a 2s target leaves almost no tolerance for a late refresh.
-        let targetDuration = max(1, Int(ceil(current.map(\.duration).max() ?? 1)))
+        // Match the original Build #45 HLS media-rendition cadence exactly.
+        // The HLS master/subtitle wrapper must not alter the underlying video playlist.
+        let targetDuration = max(1, Int((current.map(\.duration).max() ?? 1).rounded()))
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
             guard current.count >= 6,
@@ -366,7 +368,6 @@ final class MSECaptureStore {
         var playlist = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
-            "#EXT-X-START:TIME-OFFSET=0.0",
             "#EXT-X-TARGETDURATION:\(targetDuration)",
             "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
         ]
