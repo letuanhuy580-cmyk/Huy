@@ -243,18 +243,21 @@ enum VideoAirPlayScript {
       trustedGesture: trusted,
       userActivation: activation
     });
-    if (!remotePolicy.allowed) {
-      report("page.video_airplay.blocked_by_page_policy", video, {
-        reason: remotePolicy.reason
+    // The page's disableRemotePlayback flag only disables WebKit's built-in remote
+    // playback picker. It must NOT block FloatWeb's user-requested local MSE-to-HLS relay.
+    // Only keep the legacy hard-deny for ordinary direct-URL picker playback.
+    if (!scriptFed && remotePolicy.reason === "explicit_legacy_airplay_denial") {
+      report("page.video_airplay.legacy_remote_playback_denied", video, {
+        reason: remotePolicy.reason,
+        localRelayEligible: false
       });
       const label = button.querySelector("span");
-      if (label) label.textContent = "Trang chặn";
+      if (label) label.textContent = "AirPlay bị tắt";
       return;
     }
 
-    // A player may create its video element and set disableRemotePlayback before it has
-    // loaded a frame. Do not open the native cast screen until the source is actually drawable.
-    // This applies to both ordinary URLs and MediaSource/Blob-backed players.
+    // A player may create its video element before it has loaded a frame.
+    // Wait until it is actually drawable, then capture or open the direct URL.
     if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
       report("page.video_airplay.media_not_ready", video, {
         trustedGesture: trusted,
@@ -298,10 +301,8 @@ enum VideoAirPlayScript {
       return;
     }
 
-    // Direct URL video continues through WebKit's own playback-target picker.
-    // This runs synchronously inside the real tap, so the transient user activation is preserved.
-    // If the site only set the modern disableRemotePlayback flag, the explicit FloatWeb button
-    // is the user's opt-in to allow remote playback for this video.
+    // Direct URL video continues through WebKit's picker. The user's explicit tap is the
+    // opt-in to remove only the modern disableRemotePlayback restriction for this attempt.
     if (typeof video.webkitShowPlaybackTargetPicker === "function") {
       let policyOverride = false;
       if (!remotePolicy.allowed) {
