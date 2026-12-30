@@ -147,7 +147,7 @@ final class MSECaptureStore {
             return
         }
         if let marker = Self.protectedInitializationMarker(in: data) {
-            reject("protected_initialization_\\(marker)")
+            reject("protected_initialization_\(marker)")
             return
         }
 
@@ -172,7 +172,6 @@ final class MSECaptureStore {
             reject("initialization_write_failed")
         }
     }
-
     private func acceptSegment(_ data: Data, sequence: Int, duration: Double) {
         guard Self.containsBox("moof", in: data),
               Self.containsBox("mdat", in: data) else {
@@ -183,7 +182,7 @@ final class MSECaptureStore {
             return
         }
         if let marker = Self.protectedFragmentMarker(in: data) {
-            reject("protected_fragment_\\(marker)")
+            reject("protected_fragment_\(marker)")
             return
         }
         guard duration.isFinite, duration >= 0.15, duration <= 30 else {
@@ -217,8 +216,7 @@ final class MSECaptureStore {
                 discontinuityBefore: discontinuity
             ))
             discontinuityPending = false
-            // Retain a rolling window. The TV only needs the current live window; old bytes
-            // are not accumulated for the full length of a long movie.
+            // Keep a rolling window; never accumulate the full movie in memory or on disk.
             while segments.count > 32 {
                 let old = segments.removeFirst()
                 try? FileManager.default.removeItem(at: old.fileURL)
@@ -242,9 +240,8 @@ final class MSECaptureStore {
             reject("segment_write_failed")
         }
     }
-
     private func pruneUnusedInitializationFiles() {
-        var required = Set(segments.map(\\.initializationName))
+        var required = Set(segments.map(\.initializationName))
         if let currentInitializationName { required.insert(currentInitializationName) }
         for name in Array(initializationFiles.keys) where !required.contains(name) {
             if let file = initializationFiles[name] { try? FileManager.default.removeItem(at: file) }
@@ -258,7 +255,7 @@ final class MSECaptureStore {
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
-        let targetDuration = max(1, Int(ceil(current.map(\\.duration).max() ?? 1)))
+        let targetDuration = max(1, Int(ceil(current.map(\.duration).max() ?? 1)))
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
             // Keep a useful live window before exposing it to AVPlayer.
@@ -270,9 +267,9 @@ final class MSECaptureStore {
             "#EXT-X-VERSION:7",
             // Begin at the oldest captured segment so decode references remain ordered.
             "#EXT-X-START:TIME-OFFSET=0.0",
-            "#EXT-X-TARGETDURATION:\\(targetDuration)",
-            "#EXT-X-MEDIA-SEQUENCE:\\(first.sequence)",
-            "#EXT-X-MAP:URI=\\\"\\(first.initializationName)\\\""
+            "#EXT-X-TARGETDURATION:\(targetDuration)",
+            "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)",
+            "#EXT-X-MAP:URI=\"\(first.initializationName)\""
         ]
         var files: [String: URL] = [first.initializationName: firstMapURL]
         var currentMapName = first.initializationName
@@ -286,7 +283,7 @@ final class MSECaptureStore {
                         playlist.append("#EXT-X-DISCONTINUITY")
                     }
                     guard let mapURL = initializationFiles[segment.initializationName] else { return nil }
-                    playlist.append("#EXT-X-MAP:URI=\\\"\\(segment.initializationName)\\\"")
+                    playlist.append("#EXT-X-MAP:URI=\"\(segment.initializationName)\"")
                     files[segment.initializationName] = mapURL
                     currentMapName = segment.initializationName
                 }
@@ -297,16 +294,15 @@ final class MSECaptureStore {
         }
         let signature = (finished ? "end|" : "live|") +
             current.map {
-                "\\($0.sequence):\\($0.bytes):\\($0.initializationName):\\($0.discontinuityBefore)"
+                "\($0.sequence):\($0.bytes):\($0.initializationName):\($0.discontinuityBefore)"
             }.joined(separator: ",")
         if finished { playlist.append("#EXT-X-ENDLIST") }
         if deduplicate {
             guard signature != lastSnapshotSignature else { return nil }
             lastSnapshotSignature = signature
         }
-        return MSELocalHLSContent(playlistText: playlist.joined(separator: "\\n") + "\\n", files: files)
+        return MSELocalHLSContent(playlistText: playlist.joined(separator: "\n") + "\n", files: files)
     }
-
     private func publishSnapshot() {
         guard let snapshot = makeSnapshot(deduplicate: true) else { return }
         DispatchQueue.main.async { [weak self] in
