@@ -19,6 +19,8 @@ final class CastViewController: UIViewController {
     private let routePicker = AVRoutePickerView()
     private let hintLabel = UILabel()
     private var proxy: HLSProxyServer?
+    private var proxyEntryURL: URL?
+    private var activeMSEInitializationName: String?
     private var methods: [Delivery] = []
     private var methodIndex = 0
     private var attempt = 0
@@ -35,6 +37,7 @@ final class CastViewController: UIViewController {
     init(stream: CastStream, startTime: Double) {
         self.stream = stream
         self.resumeAt = startTime.isFinite ? max(startTime, 0) : 0
+        self.activeMSEInitializationName = Self.initializationMapName(in: stream.playlistText)
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -213,6 +216,7 @@ final class CastViewController: UIViewController {
                     self.tryNextMethod(reason: "local_server_unavailable")
                     return
                 }
+                self.proxyEntryURL = url
                 self.load(AVURLAsset(url: url), attempt: current)
             }
         }
@@ -474,8 +478,72 @@ final class CastViewController: UIViewController {
     }
 
     /// Publish newly captured MSE fragments to the active local HLS playlist.
+    /// When the website swaps MediaSource/SourceBuffer, the existing AVPlayerItem
+    /// has already decoded against the previous initialization segment. Some
+    /// AVFoundation/VideoToolbox paths fail after an in-place HLS EXT-X-MAP
+    /// discontinuity, so start a fresh item against the updated live playlist.
     func updateLocalHLS(_ content: MSELocalHLSContent) {
         proxy?.updateLocalHLS(content)
+
+        guard let nextInitialization = Self.initializationMapName(in: content.playlistText) else {
+            return
+        }
+        guard let previousInitialization = activeMSEInitializationName else {
+            activeMSEInitializationName = nextInitialization
+            return
+        }
+        guard nextInitialization != previousInitialization else { return }
+        activeMSEInitializationName = nextInitialization
+
+        guard !isTornDown,
+              methods.indices.contains(methodIndex),
+              methods[methodIndex] == .throughPhone,
+              let url = proxyEntryURL else {
+            AirPlayDiagnostics.shared.record(event: "cast.mse_source_generation_reload_deferred", fields: [
+                "previousInitialization": previousInitialization,
+                "initialization": nextInitialization,
+                "reason": "through_phone_player_not_active"
+            ])
+            return
+        }
+
+        let previousAttempt = attempt
+        attempt += 1
+        let currentAttempt = attempt
+        cancelPendingExternalConfirmation()
+        itemObservation = nil
+        didSeek = false
+        // A replacement MediaSource restarts its time domain; do not seek the
+        // new item to the old AVPlayer timeline.
+        resumeAt = 0
+
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+            .map { $0.portType.rawValue }.joined(separator: ",")
+        AirPlayDiagnostics.shared.record(event: "cast.mse_source_generation_player_reload", fields: [
+            "previousInitialization": previousInitialization,
+            "initialization": nextInitialization,
+            "previousAttempt": String(previousAttempt),
+            "attempt": String(currentAttempt),
+            "externalPlaybackActive": String(player.isExternalPlaybackActive),
+            "outputs": outputs.isEmpty ? "none" : outputs,
+            "samePlayerInstance": "true"
+        ])
+        load(AVURLAsset(url: url), attempt: currentAttempt)
+    }
+
+    private static func initializationMapName(in playlist: String) -> String? {
+        for line in playlist.components(separatedBy: .newlines) {
+            guard line.hasPrefix("#EXT-X-MAP:"),
+                  let start = line.range(of: "URI=\""),
+                  let end = line.range(of: "\"", range: start.upperBound..<line.endIndex) else {
+                continue
+            }
+            let value = String(line[start.upperBound..<end.lowerBound])
+            if value.hasPrefix("mse-init-") && value.hasSuffix(".mp4") {
+                return value
+            }
+        }
+        return nil
     }
 
     func relayDidFail(reason: String) {
