@@ -10,6 +10,7 @@ enum VideoAirPlayScript {
   if (window.__floatWebGestureAirPlayInstalled) return;
   window.__floatWebGestureAirPlayInstalled = true;
   const command = "__floatweb_native_video_airplay_picker_20261226";
+  const pipCommand = "__floatweb_request_pip_20261230";
 
   const report = (eventName, video, extra = {}) => {
     try {
@@ -89,12 +90,15 @@ enum VideoAirPlayScript {
     };
   };
 
-  const requestNativeCast = (video, source, captureID = "") => {
-    report("page.video_airplay.native_cast_requested", video);
+  const requestNativeCast = (video, source, captureID = "", options = {}) => {
+    report("page.video_airplay.native_cast_requested", video, {
+      sourceKind: options.sourceKind || "detected",
+      fallbackReason: options.mseFallbackReason || "none"
+    });
     try {
       const mediaSourceName = video.srcObject && video.srcObject.constructor
         ? String(video.srcObject.constructor.name || "MediaSource") : "";
-      const sourceKind = /^blob:/i.test(source)
+      const detectedSourceKind = /^blob:/i.test(source)
         ? (mediaSourceName.toLowerCase().includes("managed") ? "managed_media_source" : "blob")
         : (/^https?:/i.test(source) ? "https" : "empty");
       window.webkit.messageHandlers.floatwebStream.postMessage({
@@ -104,8 +108,9 @@ enum VideoAirPlayScript {
         currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
         page: location.href,
         ua: navigator.userAgent,
-        sourceKind: sourceKind,
+        sourceKind: options.sourceKind || detectedSourceKind,
         captureID: captureID,
+        mseFallbackReason: options.mseFallbackReason || "",
         mediaID: video.dataset.floatwebAirPlayDiagId || "untracked",
         videoWidth: video.videoWidth || 0,
         videoHeight: video.videoHeight || 0,
@@ -290,7 +295,11 @@ enum VideoAirPlayScript {
           pageRemotePlaybackDisabled: !remotePolicy.allowed,
           remotePolicyReason: remotePolicy.reason
         });
-        if (label) label.textContent = "Không hỗ trợ";
+        if (label) label.textContent = "Đang tìm nguồn dự phòng";
+        requestNativeCast(video, source, "", {
+          sourceKind: "mse_fallback",
+          mseFallbackReason: "unsupported_or_encrypted_mse_layout"
+        });
         return;
       }
       report("page.video_airplay.mse_capture_started", video, {
@@ -334,6 +343,54 @@ enum VideoAirPlayScript {
     if (label) label.textContent = "Mở chọn TV";
     return;
   }, true);
+
+  window.addEventListener("message", event => {
+    const data = event.data;
+    if (!data || data.type !== pipCommand) return;
+    if (event.source !== window && event.source !== window.parent) return;
+
+    const video = Array.from(document.querySelectorAll("video"))
+      .filter(candidate => !candidate.paused && !candidate.ended)
+      .sort((a, b) => {
+        const area = value => {
+          const rect = value.getBoundingClientRect();
+          return Math.max(0, rect.width) * Math.max(0, rect.height);
+        };
+        return area(b) - area(a);
+      })[0] || null;
+
+    if (!video) {
+      report("page.video_pip.no_playing_video", null, { reason: data.reason || "unknown" });
+    } else {
+      try {
+        if (typeof video.webkitSetPresentationMode === "function" &&
+            (typeof video.webkitSupportsPresentationMode !== "function" ||
+             video.webkitSupportsPresentationMode("picture-in-picture"))) {
+          video.webkitSetPresentationMode("picture-in-picture");
+          report("page.video_pip.requested", video, { api: "webkitSetPresentationMode", reason: data.reason || "unknown" });
+        } else if (typeof video.requestPictureInPicture === "function") {
+          const request = video.requestPictureInPicture();
+          if (request && typeof request.catch === "function") {
+            request.catch(error => report("page.video_pip.failed", video, {
+              api: "requestPictureInPicture",
+              reason: error && error.name ? error.name : "request_rejected"
+            }));
+          }
+          report("page.video_pip.requested", video, { api: "requestPictureInPicture", reason: data.reason || "unknown" });
+        } else {
+          report("page.video_pip.unsupported", video, { reason: data.reason || "unknown" });
+        }
+      } catch (error) {
+        report("page.video_pip.failed", video, {
+          reason: error && error.name ? error.name : "exception"
+        });
+      }
+    }
+
+    document.querySelectorAll("iframe").forEach(frame => {
+      try { if (frame.contentWindow) frame.contentWindow.postMessage(data, "*"); } catch (_) {}
+    });
+  }, false);
 
   window.addEventListener("message", event => {
     const data = event.data;

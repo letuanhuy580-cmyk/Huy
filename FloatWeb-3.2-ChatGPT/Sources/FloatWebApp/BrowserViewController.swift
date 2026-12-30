@@ -878,9 +878,8 @@ final class BrowserViewController: UIViewController {
                 "reason": body["reason"] as? String ?? "unsupported",
                 "mime": body["mime"] as? String ?? "unknown"
             ])
-            if pendingMSECast == nil {
-                showCastUnavailable("Nguồn MSE này chưa thể chuyển thành luồng tương thích với TV.")
-            }
+            // VideoAirPlayScript immediately tries a same-frame HLS/MP4 fallback.
+            // Do not show a premature error before that fallback is evaluated.
             return
 
         case "mse_capture_fragment_skipped":
@@ -912,7 +911,8 @@ final class BrowserViewController: UIViewController {
                 userAgent: body["ua"] as? String,
                 sourceKind: body["sourceKind"] as? String,
                 mediaID: body["mediaID"] as? String,
-                mseCaptureID: body["captureID"] as? String
+                mseCaptureID: body["captureID"] as? String,
+                mseFallbackReason: body["mseFallbackReason"] as? String
             )
             return
         }
@@ -985,9 +985,17 @@ final class BrowserViewController: UIViewController {
     private func startCast(from webView: WKWebView, duration: Double, position: Double,
                            directURL: String?, pageURL: URL?, userAgent: String?,
                            sourceKind: String? = nil, mediaID: String? = nil,
-                           mseCaptureID: String? = nil) {
+                           mseCaptureID: String? = nil, mseFallbackReason: String? = nil) {
         guard castController == nil else { return }
         let framePage = pageURL ?? webView.url
+
+        if sourceKind == "mse_fallback" {
+            AirPlayDiagnostics.shared.record(event: "cast.mse_fallback_attempted", fields: [
+                "page": framePage?.host ?? "unknown",
+                "reason": mseFallbackReason ?? "unsupported_mse_layout",
+                "mediaID": mediaID ?? "unknown"
+            ])
+        }
 
         if sourceKind == "blob" || sourceKind == "managed_media_source" {
             if let pending = pendingMSECast {
@@ -1060,7 +1068,9 @@ final class BrowserViewController: UIViewController {
             fields["sourceKind"] = sourceKind ?? "unknown"
             fields["mediaID"] = mediaID ?? "unknown"
             AirPlayDiagnostics.shared.record(event: "cast.no_stream", fields: fields)
-            if (Int(fields["dash"] ?? "0") ?? 0) > 0 {
+            if sourceKind == "mse_fallback" {
+                showCastUnavailable("Video dùng MSE nhiều luồng riêng; FloatWeb không ghép trực tiếp được và chưa tìm thấy nguồn HLS/MP4 dự phòng của chính video này.")
+            } else if (Int(fields["dash"] ?? "0") ?? 0) > 0 {
                 showCastUnavailable("Video đang dùng DASH; FloatWeb chưa có nguồn HLS/MP4 tương thích để truyền.")
             } else {
                 showCastUnavailable("Chưa tìm được nguồn HLS/MP4 của video này để truyền.")
@@ -1113,7 +1123,7 @@ final class BrowserViewController: UIViewController {
 
         if !store.hasWebsiteSubtitles && !mseSubtitleGraceCompleted.contains(captureID) {
             if mseSubtitleGraceStarted.insert(captureID).inserted {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                     guard let self else { return }
                     self.mseSubtitleGraceCompleted.insert(captureID)
                     if self.mseCaptureStores[captureID]?.hasWebsiteSubtitles != true {
@@ -1281,27 +1291,39 @@ final class BrowserViewController: UIViewController {
 
     private func requestPictureInPicture() {
         guard let webView = activeTab?.webView else { return }
-        let script = #"""
-        (function () {
-          const candidates = Array.from(document.querySelectorAll("video"));
-          const video = candidates.find(v => !v.paused && !v.ended);
-          if (!video) return "no-playing-video";
-          if (typeof video.webkitSetPresentationMode === "function" &&
-              typeof video.webkitSupportsPresentationMode === "function" &&
-              video.webkitSupportsPresentationMode("picture-in-picture")) {
-            video.webkitSetPresentationMode("picture-in-picture");
-            return "requested";
-          }
-          return "unsupported";
+        requestPictureInPicture(in: webView, reason: "manual_menu", showNotice: true)
+    }
+
+    private func requestPictureInPicture(in webView: WKWebView, reason: String, showNotice: Bool) {
+        let payload: [String: String] = [
+            "type": "__floatweb_request_pip_20261230",
+            "reason": reason
+        ]
+        let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+        let literal = String(data: data, encoding: .utf8) ?? "{}"
+        let script = """
+        (() => {
+          const request = \(literal);
+          window.postMessage(request, "*");
+          const frames = Array.from(document.querySelectorAll("iframe"));
+          frames.forEach(frame => {
+            try { if (frame.contentWindow) frame.contentWindow.postMessage(request, "*"); } catch (_) {}
+          });
+          return { frames: frames.length, videos: document.querySelectorAll("video").length };
         })();
-        """#
+        """
         webView.evaluateJavaScript(script) { [weak self] result, error in
+            guard showNotice else { return }
             DispatchQueue.main.async {
-                if error != nil { self?.showNotice("Website không cho phép mở PiP từ nút này") ; return }
-                switch result as? String {
-                case "requested": self?.showNotice("Đã gửi yêu cầu PiP tới iOS")
-                case "no-playing-video": self?.showNotice("Chưa có video đang phát")
-                default: self?.showNotice("Video này không hỗ trợ PiP hệ thống")
+                if error != nil {
+                    self?.showNotice("Không thể gửi yêu cầu PiP tới trình phát")
+                    return
+                }
+                let summary = result as? [String: Any]
+                if (summary?["videos"] as? Int ?? 0) == 0 && (summary?["frames"] as? Int ?? 0) == 0 {
+                    self?.showNotice("Trang này chưa có video để mở PiP")
+                } else {
+                    self?.showNotice("Đã gửi yêu cầu PiP tới video; iOS có thể từ chối nếu trang không hỗ trợ")
                 }
             }
         }
@@ -1347,8 +1369,11 @@ final class BrowserViewController: UIViewController {
 
     @objc private func appWillResignActive() {
         persistCurrentPage()
+        if autoPiPEnabled, let webView = activeTab?.webView {
+            requestPictureInPicture(in: webView, reason: "app_will_resign_active", showNotice: false)
+        }
         // Không gọi stopLoading(), pause media hay remove WKWebView ở đây.
-        // WebKit/iOS quyết định việc tiếp tục audio/PiP dựa trên trạng thái media và chính sách hệ thống.
+        // PiP is requested from the active page; iOS/WebKit decides whether it can start.
     }
 
     @objc private func appDidBecomeActive() {

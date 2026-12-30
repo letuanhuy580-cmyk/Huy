@@ -14,6 +14,7 @@ final class MSECaptureStore {
         let expectedParts: Int
         let kind: String
         let sequence: Int
+        let startTime: Double
         let duration: Double
         var parts: [Int: Data] = [:]
     }
@@ -41,6 +42,8 @@ final class MSECaptureStore {
     private var discontinuityPending = false
     private var segments: [Segment] = []
     private var subtitleTracks: [String: WebsiteSubtitleTrack] = [:]
+    private var subtitleRevisions: [String: Int] = [:]
+    private var subtitleFileSignatures: [String: String] = [:]
     private var sourceCodecs: [String] = []
     private var nextSequence = 0
     private var rejected = false
@@ -99,7 +102,8 @@ final class MSECaptureStore {
             ])
         }
         var partial = partials[key] ?? PartialPayload(
-            expectedParts: parts, kind: kind, sequence: sequence, duration: duration
+            expectedParts: parts, kind: kind, sequence: sequence,
+            startTime: startTime, duration: duration
         )
         guard partial.expectedParts == parts, partial.kind == kind else {
             partials[key] = nil
@@ -124,7 +128,7 @@ final class MSECaptureStore {
         if kind == "init" {
             acceptInitialization(combined)
         } else {
-            acceptSegment(combined, sequence: sequence, startTime: startTime, duration: duration)
+            acceptSegment(combined, sequence: sequence, startTime: partial.startTime, duration: duration)
         }
     }
 
@@ -152,8 +156,9 @@ final class MSECaptureStore {
             cues: merged
         )
         guard updated.cues != previous?.cues || updated.label != previous?.label ||
-              updated.language != previous?.language else { return }
+              updated.language != previous?.language || updated.isDefault != previous?.isDefault else { return }
         subtitleTracks[incoming.id] = updated
+        subtitleRevisions[incoming.id] = (subtitleRevisions[incoming.id] ?? 0) + 1
         AirPlayDiagnostics.shared.record(event: "cast.website_subtitle_captured", fields: [
             "captureID": captureID,
             "label": incoming.label,
@@ -344,13 +349,17 @@ final class MSECaptureStore {
         }
         if finished { playlist.append("#EXT-X-ENDLIST") }
         let videoPlaylistText = playlist.joined(separator: "\n") + "\n"
+        let segmentSignature = current.map {
+            "\($0.sequence):\($0.bytes):\($0.initializationName):\($0.discontinuityBefore):\($0.startTime):\($0.duration)"
+        }.joined(separator: ",")
+        let trackSignature = subtitleTracks.keys.sorted().map {
+            "\($0):\(subtitleRevisions[$0] ?? 0)"
+        }.joined(separator: ",")
         let signature = (finished ? "end|" : "live|") +
-            current.map {
-                "\($0.sequence):\($0.bytes):\($0.initializationName):\($0.discontinuityBefore)"
-            }.joined(separator: ",") +
-            "|subs|" + subtitleTracks.values.map {
-                "\($0.id):\($0.cues.count):\($0.cues.last?.endTime ?? 0)"
-            }.sorted().joined(separator: ",")
+            segmentSignature +
+            "|codecs|" + sourceCodecs.sorted().joined(separator: ",") +
+            "|subs|" + trackSignature
+        if deduplicate && signature == lastSnapshotSignature { return nil }
 
         var masterPlaylistText: String?
         var localPlaylists: [String: String] = [:]
@@ -368,6 +377,7 @@ final class MSECaptureStore {
                 ?? orderedTracks.first?.id
             var master = ["#EXTM3U", "#EXT-X-VERSION:7"]
             var addedTrackCount = 0
+            var activeSubtitleFileNames = Set<String>()
             for track in orderedTracks {
                 let safeID = Self.safeSubtitleID(track.id)
                 let playlistName = "subtitle-\(safeID).m3u8"
@@ -381,11 +391,17 @@ final class MSECaptureStore {
                     if segment.discontinuityBefore { subtitleLines.append("#EXT-X-DISCONTINUITY") }
                     let vttName = "subtitle-\(safeID)-\(segment.sequence).vtt"
                     let vttURL = directory.appendingPathComponent(vttName)
-                    do {
-                        try Data(Self.webVTT(track: track, segment: segment).utf8)
-                            .write(to: vttURL, options: .atomic)
-                    } catch {
-                        continue
+                    activeSubtitleFileNames.insert(vttName)
+                    let fileSignature = "\(subtitleRevisions[track.id] ?? 0)|\(segment.startTime)|\(segment.duration)"
+                    if subtitleFileSignatures[vttName] != fileSignature ||
+                       !FileManager.default.fileExists(atPath: vttURL.path) {
+                        do {
+                            try Data(Self.webVTT(track: track, segment: segment).utf8)
+                                .write(to: vttURL, options: .atomic)
+                            subtitleFileSignatures[vttName] = fileSignature
+                        } catch {
+                            continue
+                        }
                     }
                     files[vttName] = vttURL
                     subtitleLines.append(String(format: "#EXTINF:%.3f,", locale: Locale(identifier: "en_US_POSIX"), segment.duration))
@@ -406,6 +422,10 @@ final class MSECaptureStore {
                 master.append("#EXT-X-MEDIA:" + attributes.joined(separator: ","))
                 addedTrackCount += 1
             }
+            for staleName in Array(subtitleFileSignatures.keys) where !activeSubtitleFileNames.contains(staleName) {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(staleName))
+                subtitleFileSignatures[staleName] = nil
+            }
             if addedTrackCount > 0 {
                 let peakRate = current.map {
                     Int((Double($0.bytes) * 8 / max($0.duration, 0.001)).rounded(.up))
@@ -417,7 +437,7 @@ final class MSECaptureStore {
                 let bandwidth = peakRate + 250_000
                 let averageBandwidth = min(bandwidth, averageRate + 128_000)
                 var codecs: [String] = []
-                for codec in sourceCodecs + ["wvtt"] where !codecs.contains(codec) {
+                for codec in sourceCodecs where !codecs.contains(codec) {
                     codecs.append(codec)
                 }
                 master.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth),AVERAGE-BANDWIDTH=\(averageBandwidth),CODECS=\"\(codecs.joined(separator: ","))\",SUBTITLES=\"floatweb-subs\"")
@@ -428,10 +448,7 @@ final class MSECaptureStore {
             }
         }
 
-        if deduplicate {
-            guard signature != lastSnapshotSignature else { return nil }
-            lastSnapshotSignature = signature
-        }
+        if deduplicate { lastSnapshotSignature = signature }
         return MSELocalHLSContent(
             playlistText: videoPlaylistText,
             files: files,

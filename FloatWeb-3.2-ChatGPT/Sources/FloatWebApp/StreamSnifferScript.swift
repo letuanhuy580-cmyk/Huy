@@ -689,7 +689,7 @@ enum StreamSnifferScript {
                         if (discarded) state.recentSegmentBytes -= discarded.bytes.length;
                       }
                       if (state.captureID) {
-                        postPayload("segment", state, segmentSequence, completedBytes, segmentDuration);
+                        postPayload("segment", state, segmentSequence, completedBytes, segmentDuration, segmentStartTime);
                       }
                     } else if (state.captureID) {
                       post({
