@@ -1,7 +1,7 @@
 import Foundation
 
-/// Watches what the page's player downloads so the native cast screen can open the same stream.
-/// Read-only: requests, responses and media elements are passed through unchanged.
+/// Observes player streams while preserving the page's original MSE append calls.
+/// A bounded in-memory ring of unencrypted muxed fMP4 fragments supports explicit user-triggered AirPlay.
 enum StreamSnifferScript {
     static let messageName = "floatwebStream"
 
