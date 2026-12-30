@@ -141,6 +141,10 @@ final class HLSProxyServer {
         queue.async {
             self.latestLocalHLSContent = content
             self.localFilesByName = content.files
+            let shape = Self.playlistShape(content.playlistText)
+            self.note("cast.proxy_live_playlist_updated", shape.merging([
+                "inputBytes": String(content.playlistText.utf8.count)
+            ]) { _, latest in latest })
             guard let name = self.localPlaylistName,
                   var resource = self.resources[name] else { return }
             resource.text = content.playlistText
@@ -399,6 +403,10 @@ final class HLSProxyServer {
             return Double(value)
         }
         let extInfCount = lines.filter { $0.hasPrefix("#EXTINF:") }.count
+        let targetDuration = lines.first(where: { $0.hasPrefix("#EXT-X-TARGETDURATION:") })?
+            .replacingOccurrences(of: "#EXT-X-TARGETDURATION:", with: "") ?? "none"
+        let mediaSequence = lines.first(where: { $0.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") })?
+            .replacingOccurrences(of: "#EXT-X-MEDIA-SEQUENCE:", with: "") ?? "none"
         let tagNames = Array(Set(lines.filter { $0.hasPrefix("#") }
             .map { String($0.prefix(while: { $0 != ":" })) })).sorted().prefix(12)
         let longestLineBytes = lines.map { $0.utf8.count }.max() ?? 0
@@ -406,6 +414,10 @@ final class HLSProxyServer {
             "lineCount": String(lines.count),
             "segmentCount": String(segments.count),
             "extInfCount": String(extInfCount),
+            "targetDuration": targetDuration,
+            "mediaSequence": mediaSequence,
+            "firstSegment": segments.first ?? "none",
+            "lastSegment": segments.last ?? "none",
             "hasTargetDuration": String(lines.contains(where: { $0.hasPrefix("#EXT-X-TARGETDURATION:") })),
             "hasPartURI": String(!parts.isEmpty),
             "longestLineBytes": String(longestLineBytes),

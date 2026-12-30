@@ -784,6 +784,14 @@ final class BrowserViewController: UIViewController {
         let frameURL = message.frameInfo.request.url
 
         switch type {
+        case "mse_capture_reused":
+            AirPlayDiagnostics.shared.record(event: "cast.mse_capture_reused", fields: [
+                "captureID": body["captureID"] as? String ?? "unknown",
+                "bufferID": body["bufferID"] as? String ?? "unknown",
+                "currentTime": String(describing: body["currentTime"] ?? "unknown")
+            ])
+            return
+
         case "mse_capture_start":
             // A web page cannot silently enroll its media in the local relay.
             guard hasRecentTrustedGesture(in: webView),
@@ -919,6 +927,20 @@ final class BrowserViewController: UIViewController {
             guard let self else { return }
             if self.activeMSECaptureID == captureID {
                 self.castController?.updateLocalHLS(content)
+                let lines = content.playlistText.components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                let segmentNames = lines.filter { !$0.hasPrefix("#") }
+                let mediaSequence = lines.first(where: { $0.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") })?
+                    .replacingOccurrences(of: "#EXT-X-MEDIA-SEQUENCE:", with: "") ?? "unknown"
+                AirPlayDiagnostics.shared.record(event: "cast.mse_live_playlist_published", fields: [
+                    "captureID": captureID,
+                    "mediaSequence": mediaSequence,
+                    "segments": String(segmentNames.count),
+                    "firstSegment": segmentNames.first ?? "none",
+                    "lastSegment": segmentNames.last ?? "none",
+                    "playlistBytes": String(content.playlistText.utf8.count)
+                ])
             } else {
                 self.maybePresentPendingMSECast(for: captureID)
             }
@@ -951,6 +973,14 @@ final class BrowserViewController: UIViewController {
         let framePage = pageURL ?? webView.url
 
         if sourceKind == "blob" || sourceKind == "managed_media_source" {
+            if let pending = pendingMSECast {
+                AirPlayDiagnostics.shared.record(event: "cast.mse_duplicate_request_ignored", fields: [
+                    "pendingCaptureID": pending.captureID,
+                    "requestedCaptureID": mseCaptureID ?? "unknown",
+                    "reason": "capture_already_waiting_for_complete_segments"
+                ])
+                return
+            }
             guard let mseCaptureID, !mseCaptureID.isEmpty, let framePage else {
                 showCastUnavailable("FloatWeb chưa bắt đầu được bộ thu MSE cho video này.")
                 return
@@ -1079,9 +1109,16 @@ final class BrowserViewController: UIViewController {
         )
         activeMSECaptureID = captureID
         activeMSECaptureWebView = pending.webView
+        let initialLines = content.playlistText.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let initialSegments = initialLines.filter { !$0.hasPrefix("#") }
         AirPlayDiagnostics.shared.record(event: "cast.mse_local_hls_ready", fields: [
+            "captureID": captureID,
             "page": pending.pageURL.host ?? "unknown",
-            "segments": String(content.files.count - 1),
+            "segments": String(initialSegments.count),
+            "firstSegment": initialSegments.first ?? "none",
+            "lastSegment": initialSegments.last ?? "none",
             "playlistBytes": String(content.playlistText.utf8.count),
             "videoSeconds": String(format: "%.1f", pending.duration.isFinite ? pending.duration : 0),
             "mediaID": pending.mediaID ?? "unknown"

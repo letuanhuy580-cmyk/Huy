@@ -662,6 +662,20 @@ enum StreamSnifferScript {
         return "";
       }
 
+      const existingCapture = Array.from(activeMSECaptures.values()).find(session =>
+        session && session.video === video && session.infos.has(info) &&
+        info.captureID === session.captureID
+      );
+      if (existingCapture) {
+        post({
+          type: "mse_capture_reused",
+          captureID: existingCapture.captureID,
+          bufferID: info.id,
+          currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0
+        });
+        return existingCapture.captureID;
+      }
+
       const captureID = "mse-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
       info.captureID = captureID;
       const session = { captureID, video, infos: new Set([info]) };

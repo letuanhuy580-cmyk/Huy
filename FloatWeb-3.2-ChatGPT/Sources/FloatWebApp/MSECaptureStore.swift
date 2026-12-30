@@ -251,11 +251,11 @@ final class MSECaptureStore {
 
     private func makeSnapshot(deduplicate: Bool) -> MSELocalHLSContent? {
         guard !segments.isEmpty else { return nil }
-        let current = Array(segments.suffix(12))
+        let current = Array(segments.suffix(24))
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
-        let targetDuration = max(1, Int(ceil(current.map(\.duration).max() ?? 1)))
+        let targetDuration = max(1, Int((current.map(\.duration).max() ?? 1).rounded()))
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
             // Keep a useful live window before exposing it to AVPlayer.
