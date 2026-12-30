@@ -1,5 +1,0 @@
-*.xcodeproj
-DerivedData/
-build.log
-*.ipa
-.DS_Store

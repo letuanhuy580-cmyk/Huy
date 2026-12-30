@@ -380,7 +380,7 @@ enum StreamSnifferScript {
       const mime = String(info.mime || "");
       const hasVideoCodec = /(?:avc1|avc3|hvc1|hev1|vp09|av01)/i.test(mime);
       const hasAudioCodec = /(?:mp4a|ac-3|ec-3|opus)/i.test(mime);
-      if (!/^video\\/mp4/i.test(mime) || !hasVideoCodec || !hasAudioCodec) {
+      if (!/^video\/mp4/i.test(mime) || !hasVideoCodec || !hasAudioCodec) {
         post({
           type: "mse_capture_continue_rejected", captureID: session.captureID,
           bufferID: info.id, reason: "replacement_source_not_one_muxed_video_mp4",
