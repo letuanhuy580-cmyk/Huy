@@ -393,9 +393,12 @@ enum StreamSnifferScript {
         sendCapturedSubtitleFiles(session.captureID);
         const tracks = Array.from(video.textTracks || []);
         const elements = Array.from(video.querySelectorAll("track"));
-        tracks.forEach((track, index) => {
+        const subtitleTracks = tracks.filter(track => {
           const kind = String(track.kind || "").toLowerCase();
-          if (kind !== "subtitles" && kind !== "captions" && kind !== "forced") return;
+          return kind === "subtitles" || kind === "captions" || kind === "forced";
+        });
+        const hasShowingTrack = subtitleTracks.some(track => track.mode === "showing");
+        subtitleTracks.forEach((track, index) => {
           const element = elements.find(candidate => candidate.track === track) || null;
           if (element && element.src && track.mode === "disabled") {
             if (!originalModes.has(track)) originalModes.set(track, track.mode);
@@ -421,7 +424,10 @@ enum StreamSnifferScript {
             hash ^= text.charCodeAt(i);
             hash = Math.imul(hash, 16777619);
           }
-          const signature = String(hash >>> 0) + "|" + selected.length;
+          const isDefault = track.mode === "showing" ||
+            (!hasShowingTrack && !!(element && element.default));
+          const signature = String(hash >>> 0) + "|" + selected.length +
+            "|" + track.mode + "|" + String(isDefault);
           if (fingerprint.get(trackID) === signature) return;
           fingerprint.set(trackID, signature);
           post({
@@ -431,7 +437,7 @@ enum StreamSnifferScript {
             sourceURL: element && element.src ? absolute(element.src) : "",
             label: (element && element.label) || track.label || track.language || "Website subtitles",
             language: (element && element.srclang) || track.language || "",
-            isDefault: !!(element && element.default),
+            isDefault,
             format: "vtt",
             text
           });

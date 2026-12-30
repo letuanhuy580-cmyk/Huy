@@ -44,6 +44,8 @@ final class MSECaptureStore {
     private var subtitleTracks: [String: WebsiteSubtitleTrack] = [:]
     private var subtitleRevisions: [String: Int] = [:]
     private var subtitleFileSignatures: [String: String] = [:]
+    private var subtitleSegmentDiagnosticsCount = 0
+    private var lastPublishedInitializationName: String?
     private var sourceCodecs: [String] = []
     private var nextSequence = 0
     private var rejected = false
@@ -152,11 +154,30 @@ final class MSECaptureStore {
             id: incoming.id,
             label: incoming.label,
             language: incoming.language.isEmpty ? (previous?.language ?? "") : incoming.language,
-            isDefault: incoming.isDefault || (previous?.isDefault ?? false),
+            isDefault: incoming.isDefault,
             cues: merged
         )
+        let cueMin = updated.cues.first?.startTime ?? 0
+        let cueMax = updated.cues.map(\.endTime).max() ?? 0
         guard updated.cues != previous?.cues || updated.label != previous?.label ||
               updated.language != previous?.language || updated.isDefault != previous?.isDefault else { return }
+
+        // TextTrack.mode can change when the user selects a subtitle. Treat the
+        // currently showing track as the active default instead of leaving several
+        // tracks marked DEFAULT=YES forever.
+        if incoming.isDefault {
+            let oldDefaultIDs = subtitleTracks.keys.filter {
+                $0 != incoming.id && subtitleTracks[$0]?.isDefault == true
+            }
+            for otherID in oldDefaultIDs {
+                guard let other = subtitleTracks[otherID] else { continue }
+                subtitleTracks[otherID] = WebsiteSubtitleTrack(
+                    id: other.id, label: other.label, language: other.language,
+                    isDefault: false, cues: other.cues
+                )
+                subtitleRevisions[otherID] = (subtitleRevisions[otherID] ?? 0) + 1
+            }
+        }
         subtitleTracks[incoming.id] = updated
         subtitleRevisions[incoming.id] = (subtitleRevisions[incoming.id] ?? 0) + 1
         AirPlayDiagnostics.shared.record(event: "cast.website_subtitle_captured", fields: [
@@ -164,6 +185,9 @@ final class MSECaptureStore {
             "label": incoming.label,
             "language": incoming.language.isEmpty ? "unknown" : incoming.language,
             "cueCount": String(updated.cues.count),
+            "cueMinStart": String(format: "%.3f", cueMin),
+            "cueMaxEnd": String(format: "%.3f", cueMax),
+            "selected": String(incoming.isDefault),
             "source": (body["sourceURL"] as? String).flatMap { URL(string: $0)?.host } ?? "text_track"
         ])
         publishSnapshot()
@@ -291,6 +315,8 @@ final class MSECaptureStore {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_accepted", fields: [
                 "sequence": String(nextSequence),
                 "bytes": String(data.count),
+                "startTime": String(format: "%.3f", safeStart),
+                "endTime": String(format: "%.3f", safeStart + duration),
                 "duration": String(format: "%.3f", duration),
                 "windowSegments": String(segments.count),
                 "retainedBytes": String(retainedBytes),
@@ -317,8 +343,15 @@ final class MSECaptureStore {
     }
 
     private func makeSnapshot(deduplicate: Bool) -> MSELocalHLSContent? {
-        guard !segments.isEmpty else { return nil }
-        let current = Array(segments.suffix(24))
+        guard !segments.isEmpty, let activeInitializationName = currentInitializationName else { return nil }
+
+        // A page can replace its MediaSource when the user changes subtitle/quality
+        // or the player reinitializes. The new SourceBuffer often restarts tfdt and
+        // buffered time at zero. Do not concatenate two timestamp domains in one HLS
+        // live rendition: keep serving the prior generation until the new one has a
+        // playable buffer, then publish only the latest initialization generation.
+        let activeSegments = segments.filter { $0.initializationName == activeInitializationName }
+        let current = Array(activeSegments.suffix(24))
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
@@ -335,9 +368,12 @@ final class MSECaptureStore {
             "#EXT-X-VERSION:7",
             "#EXT-X-START:TIME-OFFSET=0.0",
             "#EXT-X-TARGETDURATION:\(targetDuration)",
-            "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)",
-            "#EXT-X-MAP:URI=\"\(first.initializationName)\""
+            "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
         ]
+        if first.discontinuityBefore {
+            playlist.append("#EXT-X-DISCONTINUITY")
+        }
+        playlist.append("#EXT-X-MAP:URI=\"\(first.initializationName)\"")
         var files: [String: URL] = [first.initializationName: firstMapURL]
         var currentMapName = first.initializationName
         for (index, segment) in current.enumerated() {
@@ -368,6 +404,18 @@ final class MSECaptureStore {
             "|codecs|" + sourceCodecs.sorted().joined(separator: ",") +
             "|subs|" + trackSignature
         if deduplicate && signature == lastSnapshotSignature { return nil }
+        if lastPublishedInitializationName != first.initializationName {
+            lastPublishedInitializationName = first.initializationName
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_playlist_generation", fields: [
+                "initialization": first.initializationName,
+                "firstSequence": String(first.sequence),
+                "lastSequence": String(current.last?.sequence ?? first.sequence),
+                "startTime": String(format: "%.3f", first.startTime),
+                "endTime": String(format: "%.3f", (current.last?.startTime ?? first.startTime) + (current.last?.duration ?? first.duration)),
+                "segments": String(current.count),
+                "subtitleTracks": String(subtitleTracks.count)
+            ])
+        }
 
         var masterPlaylistText: String?
         var localPlaylists: [String: String] = [:]
@@ -404,9 +452,30 @@ final class MSECaptureStore {
                     if subtitleFileSignatures[vttName] != fileSignature ||
                        !FileManager.default.fileExists(atPath: vttURL.path) {
                         do {
-                            try Data(Self.webVTT(track: track, segment: segment).utf8)
-                                .write(to: vttURL, options: .atomic)
+                            let vtt = Self.webVTT(track: track, segment: segment)
+                            try Data(vtt.utf8).write(to: vttURL, options: .atomic)
                             subtitleFileSignatures[vttName] = fileSignature
+
+                            if subtitleSegmentDiagnosticsCount < 64 {
+                                subtitleSegmentDiagnosticsCount += 1
+                                let cueMatches = track.cues.filter {
+                                    $0.endTime > segment.startTime &&
+                                    $0.startTime < segment.startTime + segment.duration
+                                }.count
+                                let cueMin = track.cues.first?.startTime ?? 0
+                                let cueMax = track.cues.map(\.endTime).max() ?? 0
+                                AirPlayDiagnostics.shared.record(event: "cast.subtitle_segment_timeline", fields: [
+                                    "track": safeID,
+                                    "sequence": String(segment.sequence),
+                                    "segmentStart": String(format: "%.3f", segment.startTime),
+                                    "segmentEnd": String(format: "%.3f", segment.startTime + segment.duration),
+                                    "cueMinStart": String(format: "%.3f", cueMin),
+                                    "cueMaxEnd": String(format: "%.3f", cueMax),
+                                    "cueMatches": String(cueMatches),
+                                    "vttBytes": String(vtt.utf8.count),
+                                    "initialization": segment.initializationName
+                                ])
+                            }
                         } catch {
                             continue
                         }
