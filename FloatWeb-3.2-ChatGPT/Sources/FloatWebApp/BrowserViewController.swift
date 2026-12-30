@@ -1124,7 +1124,7 @@ final class BrowserViewController: UIViewController {
             pageMediaAdjustedForExternalPlayback = active
         }
         controller.onClose = { [weak self, weak webView] in
-            if pageMediaAdjustedForExternalPlayback {
+            if pageMediaAdjustedForExternalPlayback || mseCaptureID != nil {
                 webView?.evaluateJavaScript(
                     "try { window.postMessage({ type: '\(restorePageMessage)' }, '*'); } catch (_) {}",
                     completionHandler: nil
