@@ -33,6 +33,8 @@ final class BrowserViewController: UIViewController {
     private var castController: CastViewController?
     private var mseCaptureStores: [String: MSECaptureStore] = [:]
     private var pendingMSECast: PendingMSECast?
+    private var mseSubtitleGraceStarted = Set<String>()
+    private var mseSubtitleGraceCompleted = Set<String>()
     private var activeMSECaptureID: String?
     private weak var activeMSECaptureWebView: WKWebView?
 
@@ -784,6 +786,17 @@ final class BrowserViewController: UIViewController {
         let frameURL = message.frameInfo.request.url
 
         switch type {
+        case "website_subtitle_track":
+            guard let captureID = body["captureID"] as? String,
+                  let store = mseCaptureStores[captureID] else {
+                AirPlayDiagnostics.shared.record(event: "cast.website_subtitle_ignored", fields: [
+                    "reason": "no_matching_capture_store"
+                ])
+                return
+            }
+            store.receiveWebsiteSubtitle(body)
+            return
+
         case "mse_capture_reused":
             AirPlayDiagnostics.shared.record(event: "cast.mse_capture_reused", fields: [
                 "captureID": body["captureID"] as? String ?? "unknown",
@@ -939,7 +952,9 @@ final class BrowserViewController: UIViewController {
                     "segments": String(segmentNames.count),
                     "firstSegment": segmentNames.first ?? "none",
                     "lastSegment": segmentNames.last ?? "none",
-                    "playlistBytes": String(content.playlistText.utf8.count)
+                    "playlistBytes": String(content.playlistText.utf8.count),
+                    "websiteSubtitleTracks": String(content.localPlaylists.keys.filter { $0.hasPrefix("subtitle-") }.count),
+                    "hasSubtitleMaster": String(content.masterPlaylistText != nil)
                 ])
             } else {
                 self.maybePresentPendingMSECast(for: captureID)
@@ -956,6 +971,8 @@ final class BrowserViewController: UIViewController {
             self.pendingMSECast = nil
             self.stopMSECapture(in: webView, captureID: captureID)
             self.mseCaptureStores[captureID] = nil
+            self.mseSubtitleGraceStarted.remove(captureID)
+            self.mseSubtitleGraceCompleted.remove(captureID)
             self.showCastUnavailable("Không thể tạo luồng HLS từ video này (\(reason)). Hãy thử nguồn video HLS/MP4 trực tiếp.")
         }
         AirPlayDiagnostics.shared.record(event: "cast.mse_capture_store_ready", fields: [
@@ -1018,6 +1035,8 @@ final class BrowserViewController: UIViewController {
                         self.pendingMSECast = nil
                         self.stopMSECapture(in: webView, captureID: mseCaptureID)
                         self.mseCaptureStores[mseCaptureID] = nil
+                        self.mseSubtitleGraceStarted.remove(mseCaptureID)
+                        self.mseSubtitleGraceCompleted.remove(mseCaptureID)
                         self.showCastUnavailable("FloatWeb chưa nhận đủ phân đoạn video hoàn chỉnh để mở luồng cho TV.")
                     }
                     AirPlayDiagnostics.shared.record(event: "cast.mse_relay_waiting_for_segments", fields: [
@@ -1092,6 +1111,23 @@ final class BrowserViewController: UIViewController {
               let store = mseCaptureStores[captureID],
               let content = store.currentContent() else { return }
 
+        if !store.hasWebsiteSubtitles && !mseSubtitleGraceCompleted.contains(captureID) {
+            if mseSubtitleGraceStarted.insert(captureID).inserted {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                    guard let self else { return }
+                    self.mseSubtitleGraceCompleted.insert(captureID)
+                    if self.mseCaptureStores[captureID]?.hasWebsiteSubtitles != true {
+                        AirPlayDiagnostics.shared.record(event: "cast.website_subtitle_wait_expired", fields: [
+                            "captureID": captureID,
+                            "reason": "no_external_website_cues_seen_before_cast_start"
+                        ])
+                    }
+                    self.maybePresentPendingMSECast(for: captureID)
+                }
+            }
+            return
+        }
+
         pendingMSECast = nil
         let context = StreamRequestContext(
             pageURL: pending.pageURL,
@@ -1105,7 +1141,9 @@ final class BrowserViewController: UIViewController {
             isHLS: true,
             capturedPlaylists: [:],
             context: context,
-            localFiles: content.files
+            localFiles: content.files,
+            masterPlaylistText: content.masterPlaylistText,
+            localPlaylists: content.localPlaylists
         )
         activeMSECaptureID = captureID
         activeMSECaptureWebView = pending.webView
@@ -1120,6 +1158,8 @@ final class BrowserViewController: UIViewController {
             "firstSegment": initialSegments.first ?? "none",
             "lastSegment": initialSegments.last ?? "none",
             "playlistBytes": String(content.playlistText.utf8.count),
+            "websiteSubtitleTracks": String(content.localPlaylists.keys.filter { $0.hasPrefix("subtitle-") }.count),
+            "hasSubtitleMaster": String(content.masterPlaylistText != nil),
             "videoSeconds": String(format: "%.1f", pending.duration.isFinite ? pending.duration : 0),
             "mediaID": pending.mediaID ?? "unknown"
         ])
@@ -1177,6 +1217,8 @@ final class BrowserViewController: UIViewController {
                     self?.activeMSECaptureWebView = nil
                 }
                 self?.mseCaptureStores[mseCaptureID] = nil
+                self?.mseSubtitleGraceStarted.remove(mseCaptureID)
+                self?.mseSubtitleGraceCompleted.remove(mseCaptureID)
                 if self?.pendingMSECast?.captureID == mseCaptureID {
                     self?.pendingMSECast = nil
                 }

@@ -49,6 +49,8 @@ struct CastStream {
     let capturedPlaylists: [String: String]
     let context: StreamRequestContext
     let localFiles: [String: URL]
+    let masterPlaylistText: String?
+    let localPlaylists: [String: String]
 }
 
 /// One manifest or media address reported by StreamSnifferScript.
@@ -90,7 +92,9 @@ struct CapturedStream {
                 userAgent: userAgent ?? fallbackUserAgent,
                 cookies: cookies
             ),
-            localFiles: [:]
+            localFiles: [:],
+            masterPlaylistText: nil,
+            localPlaylists: [:]
         )
     }
 }

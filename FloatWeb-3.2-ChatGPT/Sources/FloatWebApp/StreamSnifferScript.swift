@@ -13,6 +13,7 @@ enum StreamSnifferScript {
   const maxText = 3000000;
   const playlists = new Map();
   const addresses = new Set();
+  const capturedSubtitleFiles = new Map();
 
   const post = payload => {
     try {
@@ -53,6 +54,41 @@ enum StreamSnifferScript {
     post({ type: "playlist", url, text });
   };
 
+  const reportSubtitleFile = (address, text, contentType = "") => {
+    try {
+      const url = absolute(address);
+      if (!url || typeof text !== "string" || !text.trim() || text.length > 2500000) return false;
+      const head = text.replace(/^\uFEFF/, "").trimStart().slice(0, 4096);
+      const looksVTT = /^WEBVTT(?:\s|$)/i.test(head);
+      const looksSRT = /(?:^|\n)\s*(?:\d+\s*\n)?\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}/m.test(head);
+      if (!(looksVTT || looksSRT)) return false;
+      const path = (() => { try { return new URL(url).pathname.split("/").pop() || ""; } catch (_) { return ""; } })();
+      const label = decodeURIComponent(path.replace(/\.(?:vtt|srt)$/i, "") || "Website subtitles");
+      const languageMatch = url.match(/(?:^|[._/-])(vi|en|ja|ko|zh|th|fr|de|es|pt)(?:[._/?#-]|$)/i);
+      const previous = capturedSubtitleFiles.get(url);
+      const format = looksVTT ? "vtt" : "srt";
+      if (previous && previous.text === text && previous.format === format) return true;
+      capturedSubtitleFiles.set(url, {
+        trackID: url, sourceURL: url, label,
+        language: languageMatch ? languageMatch[1].toLowerCase() : "",
+        isDefault: false, format, text
+      });
+      if (capturedSubtitleFiles.size > 12) capturedSubtitleFiles.delete(capturedSubtitleFiles.keys().next().value);
+      return true;
+    } catch (_) { return false; }
+  };
+
+  const sendCapturedSubtitleFiles = captureID => {
+    try {
+      capturedSubtitleFiles.forEach(track => {
+        if (track.sentCaptureID === captureID) return;
+        track.sentCaptureID = captureID;
+        const { sentCaptureID, ...payload } = track;
+        post({ type: "website_subtitle_track", captureID, ...payload });
+      });
+    } catch (_) {}
+  };
+
   const reportAddress = (type, address, extra = {}) => {
     const url = absolute(address);
     if (!/^https?:/i.test(url) || addresses.has(type + url)) return;
@@ -78,8 +114,12 @@ enum StreamSnifferScript {
 
   const inspectBlob = (url, blob) => {
     try {
-      blob.slice(0, 16).text().then(head => {
-        if (isPlaylistText(head)) blob.text().then(text => reportPlaylist(url, text), () => {});
+      blob.slice(0, 4096).text().then(head => {
+        if (reportSubtitleFile(url, head, blob.type)) {
+          blob.text().then(text => reportSubtitleFile(url, text, blob.type), () => {});
+        } else if (isPlaylistText(head)) {
+          blob.text().then(text => reportPlaylist(url, text), () => {});
+        }
       }, () => {});
     } catch (_) {}
   };
@@ -91,25 +131,22 @@ enum StreamSnifferScript {
       const kind = this.responseType;
       if (kind === "" || kind === "text") {
         const text = this.responseText;
+        const contentType = this.getResponseHeader("content-type") || "";
+        if (reportSubtitleFile(url, text, contentType)) return;
         if (isPlaylistText(text)) reportPlaylist(url, text);
         else if (isDASHManifestText(text)) reportDASH(url);
       } else if (kind === "arraybuffer") {
         const buffer = this.response;
         if (buffer && buffer.byteLength <= maxText) {
-          if (startsLikePlaylist(buffer)) {
-            reportPlaylist(url, new TextDecoder("utf-8").decode(buffer));
-          } else if (startsLikeDASHManifest(buffer)) {
-            reportDASH(url);
-          }
+          const text = new TextDecoder("utf-8").decode(buffer);
+          const contentType = this.getResponseHeader("content-type") || "";
+          if (reportSubtitleFile(url, text, contentType)) return;
+          if (startsLikePlaylist(buffer)) reportPlaylist(url, text);
+          else if (startsLikeDASHManifest(buffer)) reportDASH(url);
         }
       } else if (kind === "blob") {
         const blob = this.response;
-        if (blob && blob.size <= maxText) {
-          blob.slice(0, 2048).text().then(head => {
-            if (isDASHManifestText(head)) reportDASH(url);
-            else inspectBlob(url, blob);
-          }, () => {});
-        }
+        if (blob && blob.size <= maxText) inspectBlob(url, blob);
       }
     } catch (_) {}
   };
@@ -143,10 +180,14 @@ enum StreamSnifferScript {
               const length = Number(response.headers.get("content-length") || 0);
               const isHLS = type.indexOf("mpegurl") >= 0 || /\.m3u8($|[?#])/i.test(url);
               const isDASH = type.indexOf("dash+xml") >= 0 || /\.mpd($|[?#])/i.test(url);
+              const isSubtitle = /\.(?:vtt|srt)($|[?#])/i.test(url) ||
+                type.indexOf("text/vtt") >= 0 || type.indexOf("subrip") >= 0 ||
+                type.indexOf("subtitle") >= 0;
               const likelyText = length > 0 && length < 300000 &&
                 (!type || type.indexOf("text/") === 0 || type.indexOf("octet-stream") >= 0);
-              if (isHLS || isDASH || likelyText) {
+              if (isHLS || isDASH || isSubtitle || likelyText) {
                 response.clone().text().then(text => {
+                  if (reportSubtitleFile(url, text, type)) return;
                   if (isPlaylistText(text)) reportPlaylist(url, text);
                   else if (isDASH || isDASHManifestText(text)) reportDASH(url);
                 }, () => {});
@@ -317,7 +358,7 @@ enum StreamSnifferScript {
     }
     return btoa(binary);
   };
-  const postPayload = (kind, info, sequence, bytes, duration = 0) => {
+  const postPayload = (kind, info, sequence, bytes, duration = 0, startTime = 0) => {
     if (!info.captureID || !bytes || !bytes.length || bytes.length > 4 * 1024 * 1024) return;
     const chunkSize = 96 * 1024;
     const parts = Math.ceil(bytes.length / chunkSize);
@@ -326,10 +367,79 @@ enum StreamSnifferScript {
       const chunk = bytes.subarray(part * chunkSize, Math.min((part + 1) * chunkSize, bytes.length));
       post({
         type: "mse_payload", captureID: info.captureID, bufferID: info.id,
-        payloadKind: kind, payloadID, sequence, duration, mime: info.mime,
+        payloadKind: kind, payloadID, sequence, duration, startTime, mime: info.mime,
         part, parts, data: asBase64(chunk)
       });
     }
+  };
+
+  const subtitleClock = seconds => {
+    const ms = Math.max(0, Math.round((Number(seconds) || 0) * 1000));
+    const hours = Math.floor(ms / 3600000);
+    const minutes = Math.floor((ms % 3600000) / 60000);
+    const wholeSeconds = Math.floor((ms % 60000) / 1000);
+    const remainder = ms % 1000;
+    return String(hours).padStart(2, "0") + ":" +
+      String(minutes).padStart(2, "0") + ":" +
+      String(wholeSeconds).padStart(2, "0") + "." +
+      String(remainder).padStart(3, "0");
+  };
+
+  const startSubtitleCollection = (session, video) => {
+    const fingerprint = session.subtitleFingerprints || (session.subtitleFingerprints = new Map());
+    const originalModes = session.subtitleModes || (session.subtitleModes = new Map());
+    const collect = () => {
+      try {
+        sendCapturedSubtitleFiles(session.captureID);
+        const tracks = Array.from(video.textTracks || []);
+        const elements = Array.from(video.querySelectorAll("track"));
+        tracks.forEach((track, index) => {
+          const kind = String(track.kind || "").toLowerCase();
+          if (kind !== "subtitles" && kind !== "captions" && kind !== "forced") return;
+          const element = elements.find(candidate => candidate.track === track) || null;
+          if (element && element.src && track.mode === "disabled") {
+            if (!originalModes.has(track)) originalModes.set(track, track.mode);
+            try { track.mode = "hidden"; } catch (_) {}
+          }
+          const cues = track.cues ? Array.from(track.cues) : [];
+          if (!cues.length) return;
+          const selected = cues.slice(0, 12000).filter(cue =>
+            Number.isFinite(cue.startTime) && Number.isFinite(cue.endTime) &&
+            cue.endTime > cue.startTime && typeof cue.text === "string" && cue.text.length
+          );
+          if (!selected.length) return;
+          const trackID = element && element.src
+            ? absolute(element.src)
+            : "texttrack:" + [kind, track.language || "", track.label || "", index].join(":");
+          const text = "WEBVTT\n\n" + selected.map(cue =>
+            subtitleClock(cue.startTime) + " --> " + subtitleClock(cue.endTime) +
+            "\n" + cue.text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+          ).join("\n\n") + "\n";
+          if (text.length > 2500000) return;
+          let hash = 2166136261;
+          for (let i = 0; i < text.length; i++) {
+            hash ^= text.charCodeAt(i);
+            hash = Math.imul(hash, 16777619);
+          }
+          const signature = String(hash >>> 0) + "|" + selected.length;
+          if (fingerprint.get(trackID) === signature) return;
+          fingerprint.set(trackID, signature);
+          post({
+            type: "website_subtitle_track",
+            captureID: session.captureID,
+            trackID,
+            sourceURL: element && element.src ? absolute(element.src) : "",
+            label: (element && element.label) || track.label || track.language || "Website subtitles",
+            language: (element && element.srclang) || track.language || "",
+            isDefault: !!(element && element.default),
+            format: "vtt",
+            text
+          });
+        });
+      } catch (_) {}
+    };
+    collect();
+    if (!session.subtitleTimer) session.subtitleTimer = window.setInterval(collect, 1200);
   };
 
   // Continue the explicitly user-authorized relay if the same video element
@@ -420,7 +530,7 @@ enum StreamSnifferScript {
         info.initSent = true;
       }
       cachedSegmentsNearCurrentTime(info, video).forEach(segment => {
-        postPayload("segment", info, segment.sequence, segment.bytes, segment.duration);
+        postPayload("segment", info, segment.sequence, segment.bytes, segment.duration, segment.startTime);
       });
       return true;
     } catch (_) {
@@ -673,12 +783,13 @@ enum StreamSnifferScript {
           bufferID: info.id,
           currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0
         });
+        startSubtitleCollection(existingCapture, video);
         return existingCapture.captureID;
       }
 
       const captureID = "mse-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
       info.captureID = captureID;
-      const session = { captureID, video, infos: new Set([info]) };
+      const session = { captureID, video, infos: new Set([info]), subtitleTimer: null, subtitleFingerprints: new Map() };
       activeMSECaptures.set(captureID, session);
       video.addEventListener("ended", () => {
         if (activeMSECaptures.get(captureID) === session) {
@@ -710,12 +821,13 @@ enum StreamSnifferScript {
         cachedBytes: selectedSegments.reduce((sum, segment) => sum + segment.bytes.length, 0),
         startBufferTime: selectedSegments[0] ? selectedSegments[0].startTime : "none"
       });
+      startSubtitleCollection(session, video);
       if (info.initData) {
         postPayload("init", info, 0, info.initData);
         info.initSent = true;
       }
       selectedSegments.forEach(segment => {
-        postPayload("segment", info, segment.sequence, segment.bytes, segment.duration);
+        postPayload("segment", info, segment.sequence, segment.bytes, segment.duration, segment.startTime);
       });
       return captureID;
     } catch (_) {
@@ -727,6 +839,16 @@ enum StreamSnifferScript {
     const id = String(captureID || "");
     const session = activeMSECaptures.get(id);
     if (!session) return false;
+    if (session.subtitleTimer) {
+      window.clearInterval(session.subtitleTimer);
+      session.subtitleTimer = null;
+    }
+    if (session.subtitleModes) {
+      session.subtitleModes.forEach((mode, track) => {
+        try { track.mode = mode; } catch (_) {}
+      });
+      session.subtitleModes.clear();
+    }
     session.infos.forEach(info => {
       if (info.captureID === id) info.captureID = null;
       info.pendingMediaBytes = new Uint8Array(0);

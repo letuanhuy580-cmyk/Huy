@@ -5,6 +5,8 @@ import Foundation
 struct MSELocalHLSContent {
     let playlistText: String
     let files: [String: URL]
+    let masterPlaylistText: String?
+    let localPlaylists: [String: String]
 }
 
 final class MSECaptureStore {
@@ -18,6 +20,7 @@ final class MSECaptureStore {
 
     private struct Segment {
         let sequence: Int
+        let startTime: Double
         let duration: Double
         let fileName: String
         let fileURL: URL
@@ -37,6 +40,8 @@ final class MSECaptureStore {
     private var initializationGeneration = 0
     private var discontinuityPending = false
     private var segments: [Segment] = []
+    private var subtitleTracks: [String: WebsiteSubtitleTrack] = [:]
+    private var sourceCodecs: [String] = []
     private var nextSequence = 0
     private var rejected = false
     private var finished = false
@@ -75,8 +80,17 @@ final class MSECaptureStore {
               let encoded = body["data"] as? String,
               let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count <= 96 * 1024 else { return }
 
+        if let mime = body["mime"] as? String,
+           let range = mime.range(of: "codecs=\"", options: .caseInsensitive),
+           let end = mime[range.upperBound...].firstIndex(of: "\"") {
+            let parsed = mime[range.upperBound..<end].split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if !parsed.isEmpty { sourceCodecs = parsed }
+        }
         let sequence = body["sequence"] as? Int ?? 0
         let duration = body["duration"] as? Double ?? 0
+        let startTime = body["startTime"] as? Double ?? (segments.last.map { $0.startTime + $0.duration } ?? 0)
         let key = "\(kind)|\(payloadID)"
         if partials[key] == nil && partials.count >= 8 {
             partials.removeAll()
@@ -110,8 +124,44 @@ final class MSECaptureStore {
         if kind == "init" {
             acceptInitialization(combined)
         } else {
-            acceptSegment(combined, sequence: sequence, duration: duration)
+            acceptSegment(combined, sequence: sequence, startTime: startTime, duration: duration)
         }
+    }
+
+    var hasWebsiteSubtitles: Bool { !subtitleTracks.isEmpty }
+
+    func receiveWebsiteSubtitle(_ body: [String: Any]) {
+        guard !rejected, body["captureID"] as? String == captureID,
+              let incoming = WebsiteSubtitleTrack.decode(body) else { return }
+        let previous = subtitleTracks[incoming.id]
+        var merged = previous?.cues ?? []
+        var seen = Set(merged.map {
+            "\(Int(($0.startTime * 1000).rounded()))|\(Int(($0.endTime * 1000).rounded()))|\($0.text)"
+        })
+        for cue in incoming.cues {
+            let key = "\(Int((cue.startTime * 1000).rounded()))|\(Int((cue.endTime * 1000).rounded()))|\(cue.text)"
+            if seen.insert(key).inserted { merged.append(cue) }
+        }
+        merged.sort { $0.startTime < $1.startTime }
+        if merged.count > 20_000 { merged = Array(merged.suffix(20_000)) }
+        let updated = WebsiteSubtitleTrack(
+            id: incoming.id,
+            label: incoming.label,
+            language: incoming.language.isEmpty ? (previous?.language ?? "") : incoming.language,
+            isDefault: incoming.isDefault || (previous?.isDefault ?? false),
+            cues: merged
+        )
+        guard updated.cues != previous?.cues || updated.label != previous?.label ||
+              updated.language != previous?.language else { return }
+        subtitleTracks[incoming.id] = updated
+        AirPlayDiagnostics.shared.record(event: "cast.website_subtitle_captured", fields: [
+            "captureID": captureID,
+            "label": incoming.label,
+            "language": incoming.language.isEmpty ? "unknown" : incoming.language,
+            "cueCount": String(updated.cues.count),
+            "source": (body["sourceURL"] as? String).flatMap { URL(string: $0)?.host } ?? "text_track"
+        ])
+        publishSnapshot()
     }
 
     func finish() {
@@ -136,7 +186,9 @@ final class MSECaptureStore {
             isHLS: true,
             capturedPlaylists: [:],
             context: context,
-            localFiles: snapshot.files
+            localFiles: snapshot.files,
+            masterPlaylistText: snapshot.masterPlaylistText,
+            localPlaylists: snapshot.localPlaylists
         )
     }
 
@@ -172,7 +224,7 @@ final class MSECaptureStore {
             reject("initialization_write_failed")
         }
     }
-    private func acceptSegment(_ data: Data, sequence: Int, duration: Double) {
+    private func acceptSegment(_ data: Data, sequence: Int, startTime: Double, duration: Double) {
         guard Self.containsBox("moof", in: data),
               Self.containsBox("mdat", in: data) else {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_rejected", fields: [
@@ -206,8 +258,12 @@ final class MSECaptureStore {
         do {
             try data.write(to: file, options: .atomic)
             let discontinuity = discontinuityPending
+            let safeStart = startTime.isFinite && startTime >= 0
+                ? startTime
+                : (segments.last.map { $0.startTime + $0.duration } ?? 0)
             segments.append(Segment(
                 sequence: nextSequence,
+                startTime: safeStart,
                 duration: duration,
                 fileName: fileName,
                 fileURL: file,
@@ -258,14 +314,12 @@ final class MSECaptureStore {
         let targetDuration = max(1, Int((current.map(\.duration).max() ?? 1).rounded()))
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
-            // Keep a useful live window before exposing it to AVPlayer.
             guard current.count >= 6,
                   totalDuration >= Double(targetDuration * 3) else { return nil }
         }
         var playlist = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
-            // Begin at the oldest captured segment so decode references remain ordered.
             "#EXT-X-START:TIME-OFFSET=0.0",
             "#EXT-X-TARGETDURATION:\(targetDuration)",
             "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)",
@@ -275,13 +329,9 @@ final class MSECaptureStore {
         var currentMapName = first.initializationName
         for (index, segment) in current.enumerated() {
             if index > 0 {
-                if segment.discontinuityBefore {
-                    playlist.append("#EXT-X-DISCONTINUITY")
-                }
+                if segment.discontinuityBefore { playlist.append("#EXT-X-DISCONTINUITY") }
                 if segment.initializationName != currentMapName {
-                    if !segment.discontinuityBefore {
-                        playlist.append("#EXT-X-DISCONTINUITY")
-                    }
+                    if !segment.discontinuityBefore { playlist.append("#EXT-X-DISCONTINUITY") }
                     guard let mapURL = initializationFiles[segment.initializationName] else { return nil }
                     playlist.append("#EXT-X-MAP:URI=\"\(segment.initializationName)\"")
                     files[segment.initializationName] = mapURL
@@ -292,16 +342,146 @@ final class MSECaptureStore {
             playlist.append(segment.fileName)
             files[segment.fileName] = segment.fileURL
         }
+        if finished { playlist.append("#EXT-X-ENDLIST") }
+        let videoPlaylistText = playlist.joined(separator: "\n") + "\n"
         let signature = (finished ? "end|" : "live|") +
             current.map {
                 "\($0.sequence):\($0.bytes):\($0.initializationName):\($0.discontinuityBefore)"
-            }.joined(separator: ",")
-        if finished { playlist.append("#EXT-X-ENDLIST") }
+            }.joined(separator: ",") +
+            "|subs|" + subtitleTracks.values.map {
+                "\($0.id):\($0.cues.count):\($0.cues.last?.endTime ?? 0)"
+            }.sorted().joined(separator: ",")
+
+        var masterPlaylistText: String?
+        var localPlaylists: [String: String] = [:]
+        if !subtitleTracks.isEmpty {
+            localPlaylists["video.m3u8"] = videoPlaylistText
+            let orderedTracks = subtitleTracks.values.sorted { lhs, rhs in
+                if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
+                let lhsVietnamese = lhs.language.lowercased().hasPrefix("vi")
+                let rhsVietnamese = rhs.language.lowercased().hasPrefix("vi")
+                if lhsVietnamese != rhsVietnamese { return lhsVietnamese }
+                return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
+            }
+            let preferredDefault = orderedTracks.first(where: { $0.isDefault })?.id
+                ?? orderedTracks.first(where: { $0.language.lowercased().hasPrefix("vi") })?.id
+                ?? orderedTracks.first?.id
+            var master = ["#EXTM3U", "#EXT-X-VERSION:7"]
+            var addedTrackCount = 0
+            for track in orderedTracks {
+                let safeID = Self.safeSubtitleID(track.id)
+                let playlistName = "subtitle-\(safeID).m3u8"
+                var subtitleLines = [
+                    "#EXTM3U",
+                    "#EXT-X-VERSION:3",
+                    "#EXT-X-TARGETDURATION:\(targetDuration)",
+                    "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
+                ]
+                for segment in current {
+                    if segment.discontinuityBefore { subtitleLines.append("#EXT-X-DISCONTINUITY") }
+                    let vttName = "subtitle-\(safeID)-\(segment.sequence).vtt"
+                    let vttURL = directory.appendingPathComponent(vttName)
+                    do {
+                        try Data(Self.webVTT(track: track, segment: segment).utf8)
+                            .write(to: vttURL, options: .atomic)
+                    } catch {
+                        continue
+                    }
+                    files[vttName] = vttURL
+                    subtitleLines.append(String(format: "#EXTINF:%.3f,", locale: Locale(identifier: "en_US_POSIX"), segment.duration))
+                    subtitleLines.append(vttName)
+                }
+                guard subtitleLines.contains(where: { $0.hasSuffix(".vtt") }) else { continue }
+                if finished { subtitleLines.append("#EXT-X-ENDLIST") }
+                localPlaylists[playlistName] = subtitleLines.joined(separator: "\n") + "\n"
+                var attributes = [
+                    "TYPE=SUBTITLES",
+                    "GROUP-ID=\"floatweb-subs\"",
+                    "NAME=\"\(Self.hlsAttribute(track.label))\"",
+                    "LANGUAGE=\"\(Self.hlsAttribute(track.language.isEmpty ? "und" : track.language))\"",
+                    "AUTOSELECT=YES",
+                    "DEFAULT=\(track.id == preferredDefault ? "YES" : "NO")",
+                    "URI=\"\(playlistName)\""
+                ]
+                master.append("#EXT-X-MEDIA:" + attributes.joined(separator: ","))
+                addedTrackCount += 1
+            }
+            if addedTrackCount > 0 {
+                let peakRate = current.map {
+                    Int((Double($0.bytes) * 8 / max($0.duration, 0.001)).rounded(.up))
+                }.max() ?? 6_000_000
+                let averageRate = Int((
+                    Double(current.reduce(0) { $0 + $1.bytes }) * 8 /
+                    max(totalDuration, 0.001)
+                ).rounded(.up))
+                let bandwidth = peakRate + 250_000
+                let averageBandwidth = min(bandwidth, averageRate + 128_000)
+                var codecs: [String] = []
+                for codec in sourceCodecs + ["wvtt"] where !codecs.contains(codec) {
+                    codecs.append(codec)
+                }
+                master.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth),AVERAGE-BANDWIDTH=\(averageBandwidth),CODECS=\"\(codecs.joined(separator: ","))\",SUBTITLES=\"floatweb-subs\"")
+                master.append("video.m3u8")
+                masterPlaylistText = master.joined(separator: "\n") + "\n"
+            } else {
+                localPlaylists.removeAll()
+            }
+        }
+
         if deduplicate {
             guard signature != lastSnapshotSignature else { return nil }
             lastSnapshotSignature = signature
         }
-        return MSELocalHLSContent(playlistText: playlist.joined(separator: "\n") + "\n", files: files)
+        return MSELocalHLSContent(
+            playlistText: videoPlaylistText,
+            files: files,
+            masterPlaylistText: masterPlaylistText,
+            localPlaylists: localPlaylists
+        )
+    }
+
+    private static func safeSubtitleID(_ value: String) -> String {
+        let scalars = Array(value.unicodeScalars)
+        let selected = Array(scalars.prefix(16)) + Array(scalars.suffix(16))
+        let encoded = selected.map { String($0.value, radix: 16) }.joined()
+        return String((encoded.isEmpty ? "track" : encoded).prefix(48))
+    }
+
+    private static func hlsAttribute(_ value: String) -> String {
+        value.replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: ",", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func webVTT(track: WebsiteSubtitleTrack, segment: Segment) -> String {
+        let start = segment.startTime
+        let end = start + segment.duration
+        let ticks = UInt64(max(0, start * 90_000).rounded()) % 8_589_934_592
+        var lines = [
+            "WEBVTT",
+            "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:\(ticks)",
+            ""
+        ]
+        for cue in track.cues where cue.endTime > start && cue.startTime < end {
+            let localStart = max(0, cue.startTime - start)
+            let localEnd = min(segment.duration, cue.endTime - start)
+            guard localEnd > localStart else { continue }
+            lines.append("\(timestampString(localStart)) --> \(timestampString(localEnd))")
+            lines.append(contentsOf: cue.text.components(separatedBy: "\n"))
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func timestampString(_ seconds: Double) -> String {
+        let milliseconds = max(0, Int((seconds * 1000).rounded()))
+        let hours = milliseconds / 3_600_000
+        let minutes = (milliseconds % 3_600_000) / 60_000
+        let wholeSeconds = (milliseconds % 60_000) / 1000
+        let remainder = milliseconds % 1000
+        return String(format: "%02d:%02d:%02d.%03d", hours, minutes, wholeSeconds, remainder)
     }
     private func publishSnapshot() {
         guard let snapshot = makeSnapshot(deduplicate: true) else { return }

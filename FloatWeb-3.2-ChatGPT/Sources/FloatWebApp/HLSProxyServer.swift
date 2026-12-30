@@ -31,6 +31,7 @@ final class HLSProxyServer {
     private var resources: [String: Resource] = [:]
     private var names: [String: String] = [:]
     private var localFilesByName: [String: URL] = [:]
+    private var localPlaylistsByName: [String: String] = [:]
     private var localPlaylistName: String?
     private var latestLocalHLSContent: MSELocalHLSContent?
     private var lastNumber = 0
@@ -122,13 +123,16 @@ final class HLSProxyServer {
         queue.sync { () -> URL? in
             guard let port = self.port else { return nil }
             self.localFilesByName = stream.localFiles
-            let name = self.register(url: stream.url, text: stream.playlistText,
+            self.localPlaylistsByName = stream.localPlaylists
+            let rootText = stream.masterPlaylistText ?? stream.playlistText
+            let name = self.register(url: stream.url, text: rootText,
                                      base: stream.baseURL, kind: .playlist)
             self.localPlaylistName = name
             if let latest = self.latestLocalHLSContent {
                 self.localFilesByName = latest.files
+                self.localPlaylistsByName = latest.localPlaylists
                 if var resource = self.resources[name] {
-                    resource.text = latest.playlistText
+                    resource.text = latest.masterPlaylistText ?? latest.playlistText
                     self.resources[name] = resource
                 }
             }
@@ -141,14 +145,23 @@ final class HLSProxyServer {
         queue.async {
             self.latestLocalHLSContent = content
             self.localFilesByName = content.files
-            let shape = Self.playlistShape(content.playlistText)
+            self.localPlaylistsByName = content.localPlaylists
+            let shape = Self.playlistShape(content.masterPlaylistText ?? content.playlistText)
             self.note("cast.proxy_live_playlist_updated", shape.merging([
-                "inputBytes": String(content.playlistText.utf8.count)
+                "inputBytes": String((content.masterPlaylistText ?? content.playlistText).utf8.count),
+                "subtitleTracks": String(content.localPlaylists.keys.filter { $0.hasPrefix("subtitle-") }.count)
             ]) { _, latest in latest })
-            guard let name = self.localPlaylistName,
-                  var resource = self.resources[name] else { return }
-            resource.text = content.playlistText
-            self.resources[name] = resource
+            if let name = self.localPlaylistName, var resource = self.resources[name] {
+                resource.text = content.masterPlaylistText ?? content.playlistText
+                self.resources[name] = resource
+            }
+            for (path, text) in content.localPlaylists {
+                let key = Kind.playlist.rawValue + "|local:" + path
+                if let name = self.names[key], var resource = self.resources[name] {
+                    resource.text = text
+                    self.resources[name] = resource
+                }
+            }
         }
     }
 
@@ -497,6 +510,9 @@ final class HLSProxyServer {
 
     /// Nil for addresses that must stay as they are (data:, skd:).
     private func proxiedName(for value: String, base: URL, kind: Kind) -> String? {
+        if kind == .playlist, let text = localPlaylistsByName[value] {
+            return register(url: nil, text: text, base: base, kind: kind, identity: "local:" + value)
+        }
         // Some players point their master playlist at in-memory copies; only the captured text exists.
         if kind == .playlist, value.hasPrefix("blob:"), let text = capturedPlaylists[value] {
             return register(url: nil, text: text, base: base, kind: kind, identity: value)
