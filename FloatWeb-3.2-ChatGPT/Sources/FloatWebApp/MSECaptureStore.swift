@@ -233,6 +233,10 @@ final class MSECaptureStore {
         var playlist = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
+            // This is a rolling capture of MSE fragments, not a native live encoder.
+            // Start at the oldest captured fragment so AVPlayer decodes its references
+            // in order instead of jumping to the live edge and potentially skipping a GOP.
+            "#EXT-X-START:TIME-OFFSET=0.0",
             "#EXT-X-TARGETDURATION:\(targetDuration)",
             "#EXT-X-MEDIA-SEQUENCE:\(current[0].sequence)",
             "#EXT-X-MAP:URI=\"mse-init.mp4\""
