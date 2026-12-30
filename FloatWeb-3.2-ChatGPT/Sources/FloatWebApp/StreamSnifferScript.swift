@@ -272,9 +272,35 @@ enum StreamSnifferScript {
     output.set(tail, offset);
     return output;
   };
-  const protectedBytes = bytes =>
-    ["pssh", "sinf", "schm", "tenc", "encv", "enca", "senc", "saiz", "saio"]
-      .some(name => hasBox(bytes, name));
+  const boxPayload = box => {
+    const data = box && box.bytes;
+    if (!data || data.length < 8) return new Uint8Array(0);
+    const shortSize = (data[0] * 0x1000000) + (data[1] << 16) +
+      (data[2] << 8) + data[3];
+    return data.subarray(shortSize === 1 ? 16 : 8);
+  };
+  const childBoxes = box => topBoxes(boxPayload(box));
+  // Init-only DRM check using structural box boundaries, never compressed sample bytes.
+  const protectedInitializationMarker = bytes => {
+    const top = topBoxes(bytes);
+    if (top.some(box => box.type === "pssh")) return "pssh";
+    const moov = top.find(box => box.type === "moov");
+    if (!moov) return "";
+    const moovChildren = childBoxes(moov);
+    if (moovChildren.some(box => box.type === "pssh")) return "pssh";
+    for (const trak of moovChildren.filter(box => box.type === "trak")) {
+      const mdia = childBoxes(trak).find(box => box.type === "mdia");
+      const minf = mdia && childBoxes(mdia).find(box => box.type === "minf");
+      const stbl = minf && childBoxes(minf).find(box => box.type === "stbl");
+      const stsd = stbl && childBoxes(stbl).find(box => box.type === "stsd");
+      if (!stsd) continue;
+      const entries = topBoxes(boxPayload(stsd).subarray(8));
+      const protectedEntry = entries.find(box =>
+        box.type === "encv" || box.type === "enca" || box.type === "pssh");
+      if (protectedEntry) return protectedEntry.type;
+    }
+    return "";
+  };
   const bufferedEnd = ranges => {
     try {
       let end = 0;
@@ -360,8 +386,10 @@ enum StreamSnifferScript {
                     state.initData = initialization;
                     state.initCandidate = null;
                     if (state.captureID && !state.initSent) {
-                      if (protectedBytes(initialization)) {
-                        post({ type: "mse_capture_rejected", captureID: state.captureID, reason: "protected_init" });
+                      const protectedMarker = protectedInitializationMarker(initialization);
+                      if (protectedMarker) {
+                        post({ type: "mse_capture_rejected", captureID: state.captureID,
+                          reason: "protected_init", marker: protectedMarker });
                         state.captureID = null;
                       } else {
                         postPayload("init", state, 0, initialization);
@@ -521,8 +549,10 @@ enum StreamSnifferScript {
         post({ type: "mse_capture_rejected", reason: "encrypted_media_keys_present" });
         return "";
       }
-      if (info.initData && protectedBytes(info.initData)) {
-        post({ type: "mse_capture_rejected", reason: "protected_init" });
+      const protectedMarker = info.initData
+        ? protectedInitializationMarker(info.initData) : "";
+      if (protectedMarker) {
+        post({ type: "mse_capture_rejected", reason: "protected_init", marker: protectedMarker });
         return "";
       }
 

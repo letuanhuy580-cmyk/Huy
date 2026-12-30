@@ -141,8 +141,8 @@ final class MSECaptureStore {
             reject("initialization_missing_ftyp_or_moov")
             return
         }
-        guard !Self.containsProtectedBox(in: data) else {
-            reject("protected_initialization_detected")
+        if let marker = Self.protectedInitializationMarker(in: data) {
+            reject("protected_initialization_\(marker)")
             return
         }
 
@@ -170,8 +170,8 @@ final class MSECaptureStore {
             ])
             return
         }
-        guard !Self.containsProtectedBox(in: data) else {
-            reject("protected_fragment_detected")
+        if let marker = Self.protectedFragmentMarker(in: data) {
+            reject("protected_fragment_\(marker)")
             return
         }
         guard duration.isFinite, duration >= 0.15, duration <= 30 else {
@@ -440,9 +440,55 @@ final class MSECaptureStore {
         return false
     }
 
-    private static func containsProtectedBox(in data: Data) -> Bool {
-        // These ISO-BMFF boxes/markers indicate encrypted or DRM-oriented media.
-        let markers = ["pssh", "sinf", "schm", "tenc", "encv", "enca", "senc", "saiz", "saio"]
-        return markers.contains { containsBox($0, in: data) }
+    /// Detect encryption only from actual ISO-BMFF box boundaries. Never scan mdat payload
+    /// bytes: compressed H.264/AAC samples can coincidentally contain strings like "senc".
+    private static func protectedInitializationMarker(in data: Data) -> String? {
+        let top = boxes(in: data, range: 0..<data.count)
+        if top.contains(where: { $0.type == "pssh" }) { return "pssh" }
+        guard let moov = top.first(where: { $0.type == "moov" }) else { return nil }
+        let moovChildren = childBoxes(moov, in: data)
+        if moovChildren.contains(where: { $0.type == "pssh" }) { return "pssh" }
+
+        for trak in moovChildren where trak.type == "trak" {
+            guard let mdia = childBoxes(trak, in: data).first(where: { $0.type == "mdia" }),
+                  let minf = childBoxes(mdia, in: data).first(where: { $0.type == "minf" }),
+                  let stbl = childBoxes(minf, in: data).first(where: { $0.type == "stbl" }),
+                  let stsd = childBoxes(stbl, in: data).first(where: { $0.type == "stsd" }) else {
+                continue
+            }
+            let entriesStart = stsd.payloadOffset + 8
+            guard entriesStart < stsd.end else { continue }
+            for entry in boxes(in: data, range: entriesStart..<stsd.end) {
+                if entry.type == "encv" || entry.type == "enca" || entry.type == "pssh" {
+                    return entry.type
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func protectedFragmentMarker(in data: Data) -> String? {
+        let top = boxes(in: data, range: 0..<data.count)
+        if top.contains(where: { $0.type == "pssh" }) { return "pssh" }
+        for moof in top where moof.type == "moof" {
+            for traf in childBoxes(moof, in: data) where traf.type == "traf" {
+                for child in childBoxes(traf, in: data) {
+                    switch child.type {
+                    case "senc", "saiz", "saio", "sinf", "schm", "tenc", "encv", "enca", "pssh":
+                        return child.type
+                    case "sgpd", "sbgp":
+                        let groupingTypeOffset = child.payloadOffset + 4
+                        if groupingTypeOffset + 4 <= child.end,
+                           String(decoding: data[groupingTypeOffset..<(groupingTypeOffset + 4)],
+                                  as: UTF8.self) == "seig" {
+                            return "\(child.type)_seig"
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+        return nil
     }
 }
