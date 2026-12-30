@@ -39,8 +39,13 @@ final class MSECaptureStore {
     private var partials: [String: PartialPayload] = [:]
     private var initializationFiles: [String: URL] = [:]
     private var currentInitializationName: String?
+    // expectedBufferID changes as soon as the WebView reports a source handoff;
+    // activeBufferID changes only after that source's init segment is accepted.
+    private var expectedBufferID: String?
     private var activeBufferID: String?
     private var initializationGeneration = 0
+    private var discontinuitySequenceNumber = 0
+    private var fixedTargetDuration: Int?
     private var discontinuityPending = false
     private var segments: [Segment] = []
     // Keep superseded media files briefly: AVPlayer may still request a segment
@@ -75,6 +80,23 @@ final class MSECaptureStore {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    /// Called before the replacement SourceBuffer posts its init/media payloads.
+    /// This immediately makes delayed chunks from the previous buffer stale.
+    func beginSourceGeneration(bufferID: String) {
+        guard !rejected, !finished, !bufferID.isEmpty else { return }
+        let previousBufferID = expectedBufferID ?? activeBufferID
+        guard previousBufferID != bufferID else { return }
+        let discardedPartialCount = partials.count
+        expectedBufferID = bufferID
+        partials = partials.filter { $0.value.bufferID == bufferID }
+        AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_buffer_activated", fields: [
+            "previousBufferID": previousBufferID ?? "none",
+            "bufferID": bufferID,
+            "discardedPartialPayloads": String(discardedPartialCount),
+            "hasPreviousInitialization": String(currentInitializationName != nil)
+        ])
+    }
+
     func receive(_ body: [String: Any]) {
         guard !rejected, !finished,
               body["captureID"] as? String == captureID,
@@ -101,10 +123,12 @@ final class MSECaptureStore {
             if !parsed.isEmpty { sourceCodecs = parsed }
         }
         // Old SourceBuffers can finish posting chunks after the page has swapped
-        // its MediaSource. Never let those late fragments enter the new generation.
-        if kind == "segment", let activeBufferID, activeBufferID != bufferID {
+        // its MediaSource. Reject both media and init chunks from an older buffer.
+        let expectedBuffer = expectedBufferID ?? activeBufferID
+        if let expectedBuffer, expectedBuffer != bufferID {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_stale_source_payload_ignored", fields: [
-                "activeBufferID": activeBufferID,
+                "kind": kind,
+                "expectedBufferID": expectedBuffer,
                 "bufferID": bufferID,
                 "payloadID": payloadID
             ])
@@ -269,6 +293,8 @@ final class MSECaptureStore {
             let previousInitializationName = currentInitializationName
             let previousSegmentCount = segments.count
             if previousInitializationName != nil {
+                // Each discarded source generation advances the HLS discontinuity sequence.
+                discontinuitySequenceNumber += 1
                 // A new init segment defines a new decode/timestamp domain. Retire
                 // the old files for in-flight TV requests, but do not expose their
                 // media segments in the replacement HLS timeline.
@@ -287,6 +313,7 @@ final class MSECaptureStore {
                 ])
             }
             activeBufferID = bufferID
+            expectedBufferID = bufferID
             initializationFiles[fileName] = file
             currentInitializationName = fileName
             pruneUnusedInitializationFiles()
@@ -327,7 +354,8 @@ final class MSECaptureStore {
         }
         guard let initializationName = currentInitializationName,
               initializationFiles[initializationName] != nil,
-              activeBufferID == bufferID else {
+              activeBufferID == bufferID,
+              expectedBufferID == bufferID else {
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_segment_rejected", fields: [
                 "reason": activeBufferID == bufferID ? "segment_arrived_without_initialization" : "stale_source_buffer",
                 "bufferID": bufferID,
@@ -424,25 +452,25 @@ final class MSECaptureStore {
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
-        // Round upward rather than to nearest: observed SourceBuffer appends are
-        // commonly 2.005s, and a 2s target leaves almost no tolerance for a late refresh.
-        // Match the original Build #45 HLS media-rendition cadence exactly.
-        // The HLS master/subtitle wrapper must not alter the underlying video playlist.
-        let targetDuration = max(1, Int((current.map(\.duration).max() ?? 1).rounded()))
+        // RFC 8216 forbids changing TARGETDURATION after a live playlist has
+        // been published. Freeze it on the first playable window with one second
+        // of headroom above the longest observed segment (2.0s source chunks -> 3s).
+        let observedMaxDuration = current.map(\.duration).max() ?? 1
+        let targetDuration = fixedTargetDuration
+            ?? max(1, Int(observedMaxDuration.rounded()) + 1)
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
             guard current.count >= 6,
                   totalDuration >= Double(targetDuration * 3) else { return nil }
         }
+        if fixedTargetDuration == nil { fixedTargetDuration = targetDuration }
         var playlist = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
+            "#EXT-X-DISCONTINUITY-SEQUENCE:\(discontinuitySequenceNumber)",
             "#EXT-X-TARGETDURATION:\(targetDuration)",
             "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
         ]
-        if first.discontinuityBefore {
-            playlist.append("#EXT-X-DISCONTINUITY")
-        }
         playlist.append("#EXT-X-MAP:URI=\"\(first.initializationName)\"")
         var files: [String: URL] = [first.initializationName: firstMapURL]
         var currentMapName = first.initializationName
@@ -470,6 +498,7 @@ final class MSECaptureStore {
             "\($0):\(subtitleRevisions[$0] ?? 0)"
         }.joined(separator: ",")
         let signature = (finished ? "end|" : "live|") +
+            "discontinuity|\(discontinuitySequenceNumber)|target|\(fixedTargetDuration ?? 0)|" +
             segmentSignature +
             "|codecs|" + sourceCodecs.sorted().joined(separator: ",") +
             "|subs|" + trackSignature
@@ -483,6 +512,7 @@ final class MSECaptureStore {
                 "startTime": String(format: "%.3f", first.startTime),
                 "endTime": String(format: "%.3f", (current.last?.startTime ?? first.startTime) + (current.last?.duration ?? first.duration)),
                 "segments": String(current.count),
+                "discontinuitySequence": String(discontinuitySequenceNumber),
                 "subtitleTracks": String(subtitleTracks.count)
             ])
         }
@@ -510,11 +540,14 @@ final class MSECaptureStore {
                 var subtitleLines = [
                     "#EXTM3U",
                     "#EXT-X-VERSION:3",
+                    "#EXT-X-DISCONTINUITY-SEQUENCE:\(discontinuitySequenceNumber)",
                     "#EXT-X-TARGETDURATION:\(targetDuration)",
                     "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
                 ]
-                for segment in current {
-                    if segment.discontinuityBefore { subtitleLines.append("#EXT-X-DISCONTINUITY") }
+                for (index, segment) in current.enumerated() {
+                    if index > 0 && segment.discontinuityBefore {
+                        subtitleLines.append("#EXT-X-DISCONTINUITY")
+                    }
                     let vttName = "subtitle-\(safeID)-\(segment.sequence).vtt"
                     let vttURL = directory.appendingPathComponent(vttName)
                     activeSubtitleFileNames.insert(vttName)

@@ -839,9 +839,18 @@ final class BrowserViewController: UIViewController {
                 ])
                 return
             }
+            guard let bufferID = body["bufferID"] as? String, !bufferID.isEmpty,
+                  let store = mseCaptureStores[captureID] else {
+                AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_handoff_ignored", fields: [
+                    "reason": "missing_buffer_id_or_capture_store",
+                    "captureID": captureID
+                ])
+                return
+            }
+            store.beginSourceGeneration(bufferID: bufferID)
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_source_handoff", fields: [
                 "captureID": captureID,
-                "bufferID": body["bufferID"] as? String ?? "unknown",
+                "bufferID": bufferID,
                 "replacedBufferIDs": body["replacedBufferIDs"] as? String ?? "none",
                 "mime": body["mime"] as? String ?? "unknown",
                 "sourceURL": body["sourceURL"] as? String ?? "unknown",
