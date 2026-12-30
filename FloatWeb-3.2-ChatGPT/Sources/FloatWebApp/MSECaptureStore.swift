@@ -332,7 +332,7 @@ final class MSECaptureStore {
     private static func initializationLayout(_ data: Data) -> [String: String] {
         let top = boxes(in: data, range: 0..<data.count)
         guard let moov = top.first(where: { $0.type == "moov" }) else {
-            return ["topBoxes": top.map(\\.type).joined(separator: ","), "moov": "missing"]
+            return ["topBoxes": top.map(\.type).joined(separator: ","), "moov": "missing"]
         }
         let tracks = childBoxes(moov, in: data).filter { $0.type == "trak" }
         var descriptions: [String] = []
@@ -361,19 +361,19 @@ final class MSECaptureStore {
                        let stsd = childBoxes(stbl, in: data).first(where: { $0.type == "stsd" }) {
                         let entriesStart = stsd.payloadOffset + 8
                         if entriesStart < stsd.end {
-                            sampleEntries = boxes(in: data, range: entriesStart..<stsd.end).map(\\.type)
+                            sampleEntries = boxes(in: data, range: entriesStart..<stsd.end).map(\.type)
                         }
                     }
                 }
             }
-            descriptions.append("id=\\(trackID):handler=\\(handler):entries=\\(sampleEntries.joined(separator: "+"))")
+            descriptions.append("id=\(trackID):handler=\(handler):entries=\(sampleEntries.joined(separator: "+"))")
         }
         let trex = top.first(where: { $0.type == "moov" })
             .flatMap { childBoxes($0, in: data).first(where: { $0.type == "mvex" }) }
             .map { childBoxes($0, in: data).filter { $0.type == "trex" } } ?? []
         let trexIDs = trex.compactMap { readUInt32(data, at: $0.payloadOffset + 4) }.map(String.init)
         return [
-            "topBoxes": top.map(\\.type).joined(separator: ","),
+            "topBoxes": top.map(\.type).joined(separator: ","),
             "trackCount": String(tracks.count),
             "tracks": descriptions.joined(separator: "|"),
             "trexTrackIDs": trexIDs.joined(separator: ",")
@@ -410,12 +410,12 @@ final class MSECaptureStore {
                 let sampleCounts = truns.compactMap {
                     readUInt32(data, at: $0.payloadOffset + 4)
                 }.map(String.init)
-                trafDescriptions.append("track=\\(trackID):tfdt=\\(decodeTime):trunSamples=\\(sampleCounts.joined(separator: "+"))")
+                trafDescriptions.append("track=\(trackID):tfdt=\(decodeTime):trunSamples=\(sampleCounts.joined(separator: "+"))")
             }
         }
         return [
             "sequence": String(sequence),
-            "topBoxes": top.map(\\.type).joined(separator: ","),
+            "topBoxes": top.map(\.type).joined(separator: ","),
             "moofCount": String(moofs.count),
             "trafCount": String(trafDescriptions.count),
             "trafs": trafDescriptions.joined(separator: "|"),
