@@ -259,6 +259,7 @@ final class CastViewController: UIViewController {
             refreshExternalPlaybackState(reason: "item_ready")
         case .failed:
             playerController.view.isHidden = true
+            recordPlayerFailure(item.error, item: item, source: "item_status_failed")
             tryNextMethod(reason: describe(item.error))
         default:
             break
@@ -394,17 +395,44 @@ final class CastViewController: UIViewController {
         let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
         DispatchQueue.main.async {
             guard let item, item === self.player.currentItem else { return }
-            self.tryNextMethod(reason: self.describe(error))
+            self.recordPlayerFailure(error ?? item.error, item: item, source: "failed_to_play_to_end")
+            self.tryNextMethod(reason: self.describe(error ?? item.error))
         }
+    }
+
+    private func recordPlayerFailure(_ error: Error?, item: AVPlayerItem, source: String) {
+        guard let error = error as NSError? else { return }
+        let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        let isExternalPlaybackUnsupported =
+            error.domain == "AVFoundationErrorDomain" && error.code == -11870
+        AirPlayDiagnostics.shared.record(event: "cast.player_error_detail", fields: [
+            "source": source,
+            "domain": error.domain,
+            "code": String(error.code),
+            "classification": isExternalPlaybackUnsupported
+                ? "external_playback_not_supported_for_asset" : "other",
+            "description": error.localizedDescription,
+            "failureReason": error.localizedFailureReason ?? "none",
+            "recoverySuggestion": error.localizedRecoverySuggestion ?? "none",
+            "underlyingDomain": underlying?.domain ?? "none",
+            "underlyingCode": underlying.map { String($0.code) } ?? "none",
+            "itemStatus": String(item.status.rawValue),
+            "bufferEmpty": String(item.isPlaybackBufferEmpty),
+            "bufferFull": String(item.isPlaybackBufferFull),
+            "likelyToKeepUp": String(item.isPlaybackLikelyToKeepUp),
+            "externalPlaybackActive": String(player.isExternalPlaybackActive)
+        ])
     }
 
     @objc private func errorLogged(_ notification: Notification) {
         guard let item = notification.object as? AVPlayerItem,
               let entry = item.errorLog()?.events.last else { return }
+        let uriHost = URLComponents(string: entry.uri ?? "")?.host ?? "none"
         AirPlayDiagnostics.shared.record(event: "cast.player_error", fields: [
             "status": String(entry.errorStatusCode),
             "domain": entry.errorDomain,
-            "comment": entry.errorComment ?? "none"
+            "comment": entry.errorComment ?? "none",
+            "uriHost": uriHost
         ])
     }
 

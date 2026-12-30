@@ -217,7 +217,9 @@ final class MSECaptureStore {
         let targetDuration = max(1, Int(ceil(current.map(\.duration).max() ?? 1)))
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
-            guard current.count >= 3,
+            // Apple’s live HLS authoring guidance requires at least six media segments.
+            // Wait for a complete six-segment window before exposing the relay to AVPlayer.
+            guard current.count >= 6,
                   totalDuration >= Double(targetDuration * 3) else { return nil }
         }
         var playlist = [

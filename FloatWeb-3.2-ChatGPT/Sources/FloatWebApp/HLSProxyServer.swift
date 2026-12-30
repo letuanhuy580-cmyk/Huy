@@ -544,6 +544,17 @@ final class HLSProxyServer {
                 let data = try Data(contentsOf: localFileURL, options: [.mappedIfSafe])
                 let typeURL = URL(fileURLWithPath: localFileURL.lastPathComponent)
                 let contentType = Self.contentType(for: data, kind: resource.kind, url: typeURL)
+                if resource.kind == .map || (resource.kind == .segment && !didLogSegment) {
+                    if resource.kind == .segment { didLogSegment = true }
+                    note("cast.proxy_local_file_served", [
+                        "kind": resource.kind.rawValue,
+                        "name": localFileURL.lastPathComponent,
+                        "bytes": String(data.count),
+                        "contentType": contentType,
+                        "headOnly": String(headOnly),
+                        "range": range ?? "none"
+                    ])
+                }
                 var headers = ["Content-Type": contentType, "Accept-Ranges": "bytes"]
                 if let range, range.lowercased().hasPrefix("bytes=") {
                     let value = String(range.dropFirst(6))
@@ -628,7 +639,10 @@ final class HLSProxyServer {
         if head.count > 188 && head[0] == 0x47 && head[188] == 0x47 { return "video/mp2t" }
         if head.count >= 8 {
             let box = String(decoding: head[4..<8], as: UTF8.self)
-            if ["ftyp", "styp", "moof", "sidx", "emsg", "prft"].contains(box) { return "video/mp4" }
+            if box == "ftyp" { return "video/mp4" }
+            if ["styp", "moof", "sidx", "emsg", "prft"].contains(box) {
+                return url.pathExtension.lowercased() == "m4s" ? "video/iso.segment" : "video/mp4"
+            }
         }
         if head.starts(with: Array("WEBVTT".utf8)) || head.starts(with: [0xEF, 0xBB, 0xBF, 0x57]) {
             return "text/vtt"
@@ -638,7 +652,8 @@ final class HLSProxyServer {
             return "audio/aac"
         }
         switch url.pathExtension.lowercased() {
-        case "m4s", "mp4", "m4v", "cmfv": return "video/mp4"
+        case "m4s": return "video/iso.segment"
+        case "mp4", "m4v", "cmfv": return "video/mp4"
         case "m4a", "cmfa": return "audio/mp4"
         case "aac": return "audio/aac"
         case "vtt": return "text/vtt"
