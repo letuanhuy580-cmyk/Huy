@@ -1,9 +1,9 @@
 import Foundation
 
 /// Per-video AirPlay button injected into every frame, acting only on a real tap.
-/// A video with its own address uses WebKit's AirPlay picker (the Build 62 path). A video fed by
-/// script (blob / MediaSource) has nothing the TV can load, so the app plays the stream natively.
-/// The page's video element is never modified.
+/// Direct-address videos use FloatWeb's native AVPlayer route picker and external-playback checks.
+/// Script-fed videos (blob / MediaSource) are relayed through a local HLS playlist.
+/// The page's remote-playback policy is left untouched; both paths require an explicit user tap.
 enum VideoAirPlayScript {
     static let source = #"""
 (() => {
@@ -319,46 +319,20 @@ enum VideoAirPlayScript {
       return;
     }
 
-    // Direct URL video continues through WebKit's picker. The user's explicit tap is the
-    // opt-in to remove only the modern disableRemotePlayback restriction for this attempt.
-    if (typeof video.webkitShowPlaybackTargetPicker === "function") {
-      let policyOverride = false;
-      if (!remotePolicy.allowed) {
-        try { video.removeAttribute("disableRemotePlayback"); } catch (_) {}
-        try { video.disableRemotePlayback = false; } catch (_) {}
-        try {
-          if (typeof video.webkitWirelessVideoPlaybackDisabled === "boolean") {
-            video.webkitWirelessVideoPlaybackDisabled = false;
-          }
-        } catch (_) {}
-        policyOverride = !video.hasAttribute("disableRemotePlayback") &&
-          video.disableRemotePlayback !== true &&
-          video.webkitWirelessVideoPlaybackDisabled !== true;
-      }
-
-      try {
-        video.webkitShowPlaybackTargetPicker();
-        report("page.video_airplay.picker_invoked", video, {
-          trustedGesture: trusted,
-          userActivation: activation,
-          scriptFed: scriptFed,
-          pagePolicyOverride: policyOverride
-        });
-        if (label) label.textContent = "Đang mở";
-        return;
-      } catch (error) {
-        report("page.video_airplay.picker_error", video, {
-          errorName: error && error.name ? error.name : "unknown",
-          trustedGesture: trusted,
-          userActivation: activation,
-          scriptFed: scriptFed,
-          pagePolicyOverride: policyOverride
-        });
-      }
-    }
-
-    // Only fall back to the native AVPlayer relay if WebKit cannot open its picker.
+    // Direct HTTPS sources go through FloatWeb's native AVPlayer path. The latest test
+    // showed WebKit's inline picker briefly switching to AirPlay, then dropping back to
+    // Speaker before a stable remote playback session formed. The native cast screen
+    // exposes AVRoutePickerView and confirms AVPlayer external playback before pausing
+    // the page's own video. The page's disableRemotePlayback flag does not govern this
+    // separate, user-requested native player, so leave the page element untouched.
+    report("page.video_airplay.native_cast_path_selected", video, {
+      pageRemotePlaybackDisabled: !remotePolicy.allowed,
+      pagePolicyIgnoredForNativeRelay: true,
+      sourceKind: "https"
+    });
     requestNativeCast(video, source);
+    if (label) label.textContent = "Mở chọn TV";
+    return;
   }, true);
 
   window.addEventListener("message", event => {
