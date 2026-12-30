@@ -755,6 +755,47 @@ enum StreamSnifferScript {
   // running so the page continues to append new media fragments for the TV.
   const preCastMutedState = new WeakMap();
   let mutedForMSERelay = [];
+  window.__floatWebPrepareMSEForRelay = (video, captureID = "") => {
+    try {
+      if (!(video instanceof HTMLVideoElement) || !video.isConnected || video.ended) return false;
+      if (!preCastMutedState.has(video)) preCastMutedState.set(video, !!video.muted);
+      if (!mutedForMSERelay.includes(video)) mutedForMSERelay.push(video);
+      video.muted = true;
+      const fields = {
+        captureID: String(captureID || ""),
+        pausedBefore: String(video.paused),
+        readyState: String(video.readyState),
+        currentTime: String(Number.isFinite(video.currentTime) ? video.currentTime : 0)
+      };
+      if (video.paused) {
+        const result = video.play();
+        if (result && typeof result.then === "function") {
+          result.then(() => {
+            post({ type: "mse_source_playback", outcome: "playing", ...fields });
+          }).catch(error => {
+            post({
+              type: "mse_source_playback",
+              outcome: "rejected",
+              reason: error && error.name ? String(error.name) : "play_rejected",
+              ...fields
+            });
+          });
+        } else {
+          post({ type: "mse_source_playback", outcome: "play_requested", ...fields });
+        }
+      } else {
+        post({ type: "mse_source_playback", outcome: "already_playing", ...fields });
+      }
+      return true;
+    } catch (error) {
+      post({
+        type: "mse_source_playback",
+        outcome: "error",
+        reason: error && error.name ? String(error.name) : "unknown"
+      });
+      return false;
+    }
+  };
   window.addEventListener("message", event => {
     const data = event.data;
     if (!data || (data.type !== "__floatweb_pause_media" &&

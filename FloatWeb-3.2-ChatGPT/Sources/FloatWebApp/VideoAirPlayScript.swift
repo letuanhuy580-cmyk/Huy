@@ -300,8 +300,22 @@ enum VideoAirPlayScript {
         pageRemotePlaybackDisabled: !remotePolicy.allowed,
         pagePolicyIgnoredForLocalRelay: true
       });
+      let sourcePlaybackPrepared = false;
+      try {
+        if (typeof window.__floatWebPrepareMSEForRelay === "function") {
+          sourcePlaybackPrepared = !!window.__floatWebPrepareMSEForRelay(video, captureID);
+        }
+      } catch (_) {}
+      report("page.video_airplay.mse_source_playback_prepare_requested", video, {
+        captureID,
+        sourcePlaybackPrepared,
+        wasPaused: video.paused,
+        muted: video.muted,
+        trustedGesture: trusted,
+        userActivation: activation
+      });
       requestNativeCast(video, source, captureID);
-      if (label) label.textContent = "Đang nối TV";
+      if (label) label.textContent = "Mở chọn TV";
       return;
     }
 

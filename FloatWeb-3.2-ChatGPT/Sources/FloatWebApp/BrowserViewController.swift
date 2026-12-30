@@ -835,6 +835,17 @@ final class BrowserViewController: UIViewController {
             ])
             return
 
+        case "mse_source_playback":
+            AirPlayDiagnostics.shared.record(event: "cast.mse_source_playback", fields: [
+                "captureID": body["captureID"] as? String ?? "unknown",
+                "outcome": body["outcome"] as? String ?? "unknown",
+                "reason": body["reason"] as? String ?? "none",
+                "pausedBefore": body["pausedBefore"] as? String ?? "unknown",
+                "readyState": body["readyState"] as? String ?? "unknown",
+                "currentTime": body["currentTime"] as? String ?? "unknown"
+            ])
+            return
+
         case "mse_payload":
             guard let captureID = body["captureID"] as? String,
                   let store = mseCaptureStores[captureID] else { return }

@@ -168,8 +168,8 @@ final class CastViewController: UIViewController {
 
     private func updateHint() {
         hintLabel.text = lastConfirmedExternalPlaybackActive
-            ? "TV đang nhận hình. Giữ FloatWeb mở trong lúc xem."
-            : "Chọn TV bằng nút AirPlay; video trên iPhone vẫn được giữ trong lúc chờ."
+            ? "Đã xác nhận phát qua AirPlay. Giữ FloatWeb mở trong lúc xem."
+            : "Chưa truyền lên TV. Nhấn biểu tượng AirPlay góc trên để chọn TV."
     }
 
     // MARK: - Playback
