@@ -541,22 +541,28 @@ final class MSECaptureStore {
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
-        // Keep a stable, deliberately generous target duration for this live
-        // relay. MSE players can pause appending while replacing MediaSource /
-        // SourceBuffer; with a 3s target duration CoreMedia declares the playlist
-        // stale after only 4.5s (1.5x target duration), before the next generation
-        // has enough fragments to publish. 30s gives that handoff room without
-        // changing the actual 2s media-fragment durations.
+        // HLS receivers use TARGETDURATION to schedule live-playlist reloads.
+        // Keep it close to the actual media-fragment duration so newly captured
+        // MSE segments are discovered promptly. Never advertise a value below the
+        // largest segment duration rounded up to a whole second.
         let observedMaxDuration = current.map(\.duration).max() ?? 1
-        let targetDuration = fixedTargetDuration
-            ?? max(30, Int(observedMaxDuration.rounded()) + 1)
+        let requiredTargetDuration = max(1, Int(ceil(observedMaxDuration)))
+        let targetDuration = max(fixedTargetDuration ?? 1, requiredTargetDuration)
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
             // Buffer readiness is independent of TARGETDURATION. Requiring
             // targetDuration * 3 here would accidentally require 90s of media.
             guard current.count >= 6, totalDuration >= 6.0 else { return nil }
         }
-        if fixedTargetDuration == nil { fixedTargetDuration = targetDuration }
+        if fixedTargetDuration != targetDuration {
+            fixedTargetDuration = targetDuration
+            AirPlayDiagnostics.shared.record(event: "cast.mse_relay_target_duration", fields: [
+                "targetDuration": String(targetDuration),
+                "maxSegmentDuration": String(format: "%.3f", observedMaxDuration),
+                "segmentsInWindow": String(current.count),
+                "windowDuration": String(format: "%.3f", totalDuration)
+            ])
+        }
         var playlist = [
             "#EXTM3U",
             "#EXT-X-VERSION:7",
