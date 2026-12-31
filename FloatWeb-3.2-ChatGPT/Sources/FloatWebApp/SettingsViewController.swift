@@ -22,6 +22,11 @@ final class SettingsViewController: UITableViewController {
         fatalError("init(coder:) is not supported")
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        BrowserFontManager.apply(to: view)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Cài đặt"
