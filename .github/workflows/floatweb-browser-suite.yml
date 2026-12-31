@@ -1,0 +1,104 @@
+name: FloatWeb 3.3 Browser Suite (ChatGPT)
+
+on:
+  push:
+    branches:
+      - feature/floatweb-browser-suite-2026-12-31
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: floatweb-browser-suite-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Runner information
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          uname -m
+
+      - name: Install XcodeGen
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install --quiet xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: FloatWeb-3.2-ChatGPT
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s project.yml
+          test -s Sources/FloatWebApp/BrowserViewController.swift
+          test -s Sources/FloatWebApp/BrowserFeatureSupport.swift
+          test -s Sources/FloatWebApp/QRCodeViewController.swift
+          xcodegen generate --spec project.yml
+
+      - name: Build unsigned iOS app
+        working-directory: FloatWeb-3.2-ChatGPT
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project FloatWeb.xcodeproj \
+            -scheme FloatWeb \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/FloatWebDerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon \
+            build 2>&1 | tee "$RUNNER_TEMP/floatweb-browser-suite-build.log"
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/FloatWebDerivedData/Build/Products/Release-iphoneos/FloatWeb.app"
+          test -d "$APP"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          mkdir -p "$RUNNER_TEMP/FloatWebPackage/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/FloatWebPackage/Payload/"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/FloatWebPackage/Payload" \
+            "$GITHUB_WORKSPACE/FloatWeb-3.3-ChatGPT-unsigned.ipa"
+          test -s "$GITHUB_WORKSPACE/FloatWeb-3.3-ChatGPT-unsigned.ipa"
+          echo "Unsigned IPA created. Sign it with ESign before installing." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatWeb-3.3-ChatGPT-unsigned-IPA
+          path: FloatWeb-3.3-ChatGPT-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FloatWeb-3.3-build-log
+          path: ${{ runner.temp }}/floatweb-browser-suite-build.log
+          if-no-files-found: ignore
+          retention-days: 7
