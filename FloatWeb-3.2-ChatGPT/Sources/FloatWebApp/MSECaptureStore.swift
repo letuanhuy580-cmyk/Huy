@@ -41,6 +41,8 @@ final class MSECaptureStore {
     private var currentInitializationName: String?
     private var videoTrackID: UInt32?
     private var videoDefaultSampleFlags: UInt32?
+    private var videoResolution: String?
+    private var videoFrameRate: Double?
     private var currentGenerationHasRandomAccessPoint = false
     // expectedBufferID changes as soon as the WebView reports a source handoff;
     // activeBufferID changes only after that source's init segment is accepted.
@@ -322,6 +324,13 @@ final class MSECaptureStore {
             let metadata = Self.videoTrackMetadata(data)
             videoTrackID = metadata?.trackID
             videoDefaultSampleFlags = metadata?.defaultSampleFlags
+            if let width = metadata?.width, let height = metadata?.height,
+               width > 0, height > 0 {
+                videoResolution = "\(width)x\(height)"
+            } else {
+                videoResolution = nil
+            }
+            videoFrameRate = nil
             currentGenerationHasRandomAccessPoint = false
             fragmentLayoutLogCount = 0
             initializationFiles[fileName] = file
@@ -374,6 +383,15 @@ final class MSECaptureStore {
                 "activeBufferID": activeBufferID ?? "none"
             ])
             return
+        }
+
+        if videoFrameRate == nil, duration > 0,
+           let sampleCount = Self.videoSampleCount(in: data, videoTrackID: videoTrackID),
+           sampleCount > 0 {
+            let measuredRate = Double(sampleCount) / duration
+            if measuredRate.isFinite, measuredRate >= 1, measuredRate <= 120 {
+                videoFrameRate = measuredRate
+            }
         }
 
         if !currentGenerationHasRandomAccessPoint {
@@ -695,7 +713,23 @@ final class MSECaptureStore {
                 for codec in sourceCodecs where !codecs.contains(codec) {
                     codecs.append(codec)
                 }
-                master.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth),AVERAGE-BANDWIDTH=\(averageBandwidth),CODECS=\"\(codecs.joined(separator: ","))\",SUBTITLES=\"floatweb-subs\"")
+                var variantAttributes = [
+                    "BANDWIDTH=\(bandwidth)",
+                    "AVERAGE-BANDWIDTH=\(averageBandwidth)",
+                    "CODECS=\"\(codecs.joined(separator: ","))\""
+                ]
+                if let resolution = videoResolution {
+                    variantAttributes.append("RESOLUTION=\(resolution)")
+                }
+                if let frameRate = videoFrameRate {
+                    variantAttributes.append(String(
+                        format: "FRAME-RATE=%.3f",
+                        locale: Locale(identifier: "en_US_POSIX"),
+                        frameRate
+                    ))
+                }
+                variantAttributes.append("SUBTITLES=\"floatweb-subs\"")
+                master.append("#EXT-X-STREAM-INF:" + variantAttributes.joined(separator: ","))
                 master.append("video.m3u8")
                 masterPlaylistText = master.joined(separator: "\n") + "\n"
             } else {
@@ -888,6 +922,8 @@ final class MSECaptureStore {
     private struct VideoTrackMetadata {
         let trackID: UInt32
         let defaultSampleFlags: UInt32?
+        let width: Int?
+        let height: Int?
     }
 
     private struct VideoSampleAccess {
@@ -934,7 +970,58 @@ final class MSECaptureStore {
         let defaultFlags = matchingTrex.flatMap {
             readUInt32(data, at: $0.payloadOffset + 20)
         }
-        return VideoTrackMetadata(trackID: videoID, defaultSampleFlags: defaultFlags)
+        let matchingTrack = moovChildren.first { track in
+            guard track.type == "trak",
+                  let tkhd = childBoxes(track, in: data).first(where: { $0.type == "tkhd" }) else {
+                return false
+            }
+            let version = data[tkhd.payloadOffset]
+            let idOffset = tkhd.payloadOffset + (version == 1 ? 20 : 12)
+            return readUInt32(data, at: idOffset) == videoID
+        }
+        let dimensions: (Int?, Int?) = {
+            guard let track = matchingTrack,
+                  let tkhd = childBoxes(track, in: data).first(where: { $0.type == "tkhd" }) else {
+                return (nil, nil)
+            }
+            let version = data[tkhd.payloadOffset]
+            let widthOffset = tkhd.payloadOffset + (version == 1 ? 88 : 76)
+            guard widthOffset + 8 <= tkhd.end,
+                  let rawWidth = readUInt32(data, at: widthOffset),
+                  let rawHeight = readUInt32(data, at: widthOffset + 4) else {
+                return (nil, nil)
+            }
+            return (Int(rawWidth >> 16), Int(rawHeight >> 16))
+        }()
+        return VideoTrackMetadata(
+            trackID: videoID,
+            defaultSampleFlags: defaultFlags,
+            width: dimensions.0,
+            height: dimensions.1
+        )
+    }
+
+    private static func videoSampleCount(in data: Data, videoTrackID: UInt32?) -> UInt32? {
+        guard let videoTrackID else { return nil }
+        var total: UInt64 = 0
+        for moof in boxes(in: data, range: 0..<data.count) where moof.type == "moof" {
+            for traf in childBoxes(moof, in: data) where traf.type == "traf" {
+                let children = childBoxes(traf, in: data)
+                guard let tfhd = children.first(where: { $0.type == "tfhd" }),
+                      readUInt32(data, at: tfhd.payloadOffset + 4) == videoTrackID else {
+                    continue
+                }
+                for trun in children where trun.type == "trun" {
+                    guard trun.payloadOffset + 8 <= trun.end,
+                          let count = readUInt32(data, at: trun.payloadOffset + 4) else {
+                        continue
+                    }
+                    total += UInt64(count)
+                }
+            }
+        }
+        guard total > 0, total <= UInt64(UInt32.max) else { return nil }
+        return UInt32(total)
     }
 
     private static func readUInt24(_ data: Data, at offset: Int) -> UInt32? {
