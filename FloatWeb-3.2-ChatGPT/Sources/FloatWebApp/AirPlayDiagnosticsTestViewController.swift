@@ -150,6 +150,11 @@ final class AirPlayDiagnosticsTestViewController: UIViewController {
     })();
     """#
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        BrowserFontManager.apply(to: view)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Thử AirPlay"
