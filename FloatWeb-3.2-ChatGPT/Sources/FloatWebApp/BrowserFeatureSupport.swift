@@ -125,7 +125,7 @@ enum BrowserFeatureStore {
           rules.push("html{background:#15171b !important;filter:invert(1) hue-rotate(180deg) !important}");
           rules.push("img,video,canvas,iframe,svg,picture{filter:invert(1) hue-rotate(180deg) !important}");
         }
-        style.textContent = rules.join("\\n");
+        style.textContent = rules.join("\n");
         try {
           document.querySelectorAll("iframe").forEach(frame => {
             frame.contentWindow && frame.contentWindow.postMessage({ __floatwebFontConfig: cfg }, "*");
@@ -232,7 +232,7 @@ enum BrowserFontManager {
     static func applyToVisibleAppWindows() {
         let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .flatMap(\.windows)
+            .flatMap { $0.windows }
         windows.forEach { apply(to: $0) }
     }
 
