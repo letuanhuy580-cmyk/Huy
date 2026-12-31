@@ -92,6 +92,7 @@ final class BrowserViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         backgroundGradient.frame = view.bounds
+        BrowserFontManager.apply(to: view)
     }
 
     deinit {
@@ -339,6 +340,12 @@ final class BrowserViewController: UIViewController {
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: false
             ))
+            // Apply the same custom font inside cross-origin iframes and embedded players.
+            controller.addUserScript(WKUserScript(
+                source: BrowserFeatureStore.webFontBridgeScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            ))
         }
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
@@ -562,7 +569,9 @@ final class BrowserViewController: UIViewController {
                 self?.findInPage()
             },
             zoomMenu(),
-            fontMenu(),
+            UIAction(title: "Nhập font cho toàn app + website…", image: UIImage(systemName: "textformat")) { [weak self] _ in
+                self?.showExtensions()
+            },
             textSizeMenu()
         ]
         if currentWebURL != nil {
@@ -649,28 +658,6 @@ final class BrowserViewController: UIViewController {
                     self?.setZoom(1)
                 }
             ]
-        )
-    }
-
-    private func fontMenu() -> UIMenu {
-        let selected = BrowserFeatureStore.fontChoice(for: currentWebURL)
-        let choices = BrowserFeatureStore.fontChoices.map { choice in
-            UIAction(
-                title: choice.title,
-                state: selected == choice.id ? .on : .off
-            ) { [weak self] _ in
-                guard let self else { return }
-                BrowserFeatureStore.setFontChoice(choice.id, for: self.currentWebURL)
-                if let webView = self.activeTab?.webView {
-                    self.applyPageEnhancements(to: webView)
-                }
-                self.showNotice("Đã đổi font cho website này")
-            }
-        }
-        return UIMenu(
-            title: "Font chữ",
-            image: UIImage(systemName: "textformat"),
-            children: choices
         )
     }
 
@@ -777,10 +764,15 @@ final class BrowserViewController: UIViewController {
         let controller = BrowserExtensionsViewController()
         controller.onChanged = { [weak self] in
             guard let self else { return }
+            BrowserFontManager.applyToVisibleAppWindows()
             for tab in self.tabs {
                 self.applyPageEnhancements(to: tab.webView)
             }
-            self.showNotice("Đã cập nhật tiện ích")
+            if !BrowserFontManager.isAppFontAvailable && !BrowserFeatureStore.appFontName.isEmpty {
+                self.showNotice("Đã lưu tên font. Font này chưa có trong iOS nên giao diện app đang dùng font hệ thống.", seconds: 4)
+            } else {
+                self.showNotice("Đã áp dụng font cho FloatWeb và mọi website")
+            }
         }
         presentSheet(controller)
     }
