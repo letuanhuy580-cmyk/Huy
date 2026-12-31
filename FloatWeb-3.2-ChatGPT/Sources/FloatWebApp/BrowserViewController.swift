@@ -807,7 +807,9 @@ final class BrowserViewController: UIViewController {
             sheet.detents = [.medium(), .large()]
             sheet.prefersGrabberVisible = true
         }
-        present(navigation, animated: true)
+        present(navigation, animated: true) {
+            BrowserFontManager.applyToVisibleAppWindows()
+        }
     }
 
     private func showSettings() {
