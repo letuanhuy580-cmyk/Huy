@@ -593,6 +593,9 @@ final class BrowserViewController: UIViewController {
                 // to highlight its own AirPlay control; the actual picker must be opened
                 // by the user's next direct tap inside that frame to preserve user activation.
                 self?.requestVideoAirPlay()
+            },
+            UIAction(title: "Nguồn media đã phát hiện", image: UIImage(systemName: "waveform.badge.magnifyingglass"), attributes: needsPage) { [weak self] _ in
+                self?.showMediaSources()
             }
         ]
         if HiddenAirPlayMode.current == .pip {
@@ -762,6 +765,12 @@ final class BrowserViewController: UIViewController {
     private func showQRCode() {
         guard let url = currentWebURL else { return }
         presentSheet(QRCodeViewController(url: url))
+    }
+
+    private func showMediaSources() {
+        guard let webView = activeTab?.webView else { return }
+        let controller = MediaSourcesViewController(items: streamRegistry.scanItems(for: webView))
+        presentSheet(controller)
     }
 
     private func showExtensions() {
