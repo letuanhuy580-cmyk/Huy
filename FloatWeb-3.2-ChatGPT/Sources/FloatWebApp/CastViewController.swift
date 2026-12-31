@@ -44,6 +44,11 @@ final class CastViewController: UIViewController {
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        BrowserFontManager.apply(to: view)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         // Keep the browser video visible underneath while the native AirPlay player loads.
