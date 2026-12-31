@@ -139,17 +139,25 @@ enum BrowserFeatureStore {
           apply(data.__floatwebFontConfig);
         }
       });
-      try {
-        new MutationObserver(records => {
-          records.forEach(record => record.addedNodes.forEach(node => {
-            if (node && node.tagName === "IFRAME" && window.__floatWebLastFontConfig) {
-              node.addEventListener("load", () => {
+      const watchFrames = () => {
+        if (!document.documentElement) {
+          document.addEventListener("DOMContentLoaded", watchFrames, { once: true });
+          return;
+        }
+        try {
+          new MutationObserver(records => {
+            records.forEach(record => record.addedNodes.forEach(node => {
+              if (!node || node.tagName !== "IFRAME" || !window.__floatWebLastFontConfig) return;
+              const send = () => {
                 try { node.contentWindow.postMessage({ __floatwebFontConfig: window.__floatWebLastFontConfig }, "*"); } catch (_) {}
-              }, { once: true });
-            }
-          }));
-        }).observe(document.documentElement, { childList: true, subtree: true });
-      } catch (_) {}
+              };
+              node.addEventListener("load", send, { once: true });
+              send();
+            }));
+          }).observe(document.documentElement, { childList: true, subtree: true });
+        } catch (_) {}
+      };
+      watchFrames();
       const receive = apply;
       window.__floatWebApplyFontConfig = cfg => {
         window.__floatWebLastFontConfig = cfg;
