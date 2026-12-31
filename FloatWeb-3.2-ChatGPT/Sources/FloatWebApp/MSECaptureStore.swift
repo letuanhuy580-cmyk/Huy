@@ -41,6 +41,8 @@ final class MSECaptureStore {
     private var currentInitializationName: String?
     private var videoTrackID: UInt32?
     private var videoDefaultSampleFlags: UInt32?
+    private var videoDefaultSampleSize: UInt32?
+    private var videoNALLengthSize: Int?
     private var videoResolution: String?
     private var videoFrameRate: Double?
     private var currentGenerationHasRandomAccessPoint = false
@@ -324,6 +326,8 @@ final class MSECaptureStore {
             let metadata = Self.videoTrackMetadata(data)
             videoTrackID = metadata?.trackID
             videoDefaultSampleFlags = metadata?.defaultSampleFlags
+            videoDefaultSampleSize = metadata?.defaultSampleSize
+            videoNALLengthSize = metadata?.nalLengthSize
             if let width = metadata?.width, let height = metadata?.height,
                width > 0, height > 0 {
                 videoResolution = "\(width)x\(height)"
@@ -400,17 +404,39 @@ final class MSECaptureStore {
                 videoTrackID: videoTrackID,
                 trexDefaultFlags: videoDefaultSampleFlags
             )
+            let h264Access = Self.firstH264SampleAccessPoint(
+                in: data,
+                videoTrackID: videoTrackID,
+                nalLengthSize: videoNALLengthSize,
+                defaultSampleSize: videoDefaultSampleSize
+            )
+            let shouldSkip = access.isSync == false || h264Access.isIDR == false
+            let action: String
+            if shouldSkip {
+                action = h264Access.isIDR == false
+                    ? "skip_until_h264_idr"
+                    : "skip_until_sync_sample"
+            } else if h264Access.isIDR == true {
+                action = "accept_verified_h264_idr"
+            } else {
+                action = "accept_sample_flags_fallback"
+            }
             AirPlayDiagnostics.shared.record(event: "cast.mse_relay_random_access_gate", fields: [
                 "bufferID": bufferID,
                 "source": access.source,
                 "sampleFlags": access.flags.map { String($0) } ?? "unknown",
                 "firstVideoSampleSync": access.isSync.map { String($0) } ?? "unknown",
-                "action": access.isSync == false ? "skip_until_sync_sample" : "accept"
+                "h264IDR": h264Access.isIDR.map { String($0) } ?? "unknown",
+                "h264NALTypes": h264Access.nalTypes.prefix(12).map { String($0) }.joined(separator: ","),
+                "h264Check": h264Access.reason,
+                "action": action
             ])
-            if access.isSync == false {
+            if shouldSkip {
                 return
             }
-            // Unknown flag layouts remain compatible, but are visible in diagnostics.
+            // A new MSE generation is exposed to AVPlayer only after an actual AVC
+            // IDR is confirmed. If an AVC sample cannot be inspected, preserve the
+            // original ISO-BMFF sync-flag fallback for compatibility.
             currentGenerationHasRandomAccessPoint = true
         }
 
@@ -457,7 +483,9 @@ final class MSECaptureStore {
                         data,
                         sequence: nextSequence,
                         videoTrackID: videoTrackID,
-                        trexDefaultFlags: videoDefaultSampleFlags
+                        trexDefaultFlags: videoDefaultSampleFlags,
+                        nalLengthSize: videoNALLengthSize,
+                        defaultSampleSize: videoDefaultSampleSize
                     ))
             }
             publishSnapshot()
@@ -922,6 +950,8 @@ final class MSECaptureStore {
     private struct VideoTrackMetadata {
         let trackID: UInt32
         let defaultSampleFlags: UInt32?
+        let defaultSampleSize: UInt32?
+        let nalLengthSize: Int?
         let width: Int?
         let height: Int?
     }
@@ -970,6 +1000,9 @@ final class MSECaptureStore {
         let defaultFlags = matchingTrex.flatMap {
             readUInt32(data, at: $0.payloadOffset + 20)
         }
+        let defaultSize = matchingTrex.flatMap {
+            readUInt32(data, at: $0.payloadOffset + 16)
+        }
         let matchingTrack = moovChildren.first { track in
             guard track.type == "trak",
                   let tkhd = childBoxes(track, in: data).first(where: { $0.type == "tkhd" }) else {
@@ -993,12 +1026,162 @@ final class MSECaptureStore {
             }
             return (Int(rawWidth >> 16), Int(rawHeight >> 16))
         }()
+        let videoSampleEntry: BMFFBox? = matchingTrack.flatMap { track in
+            guard let mdia = childBoxes(track, in: data).first(where: { $0.type == "mdia" }),
+                  let minf = childBoxes(mdia, in: data).first(where: { $0.type == "minf" }),
+                  let stbl = childBoxes(minf, in: data).first(where: { $0.type == "stbl" }),
+                  let stsd = childBoxes(stbl, in: data).first(where: { $0.type == "stsd" }) else {
+                return nil
+            }
+            let entriesStart = stsd.payloadOffset + 8
+            guard entriesStart < stsd.end else { return nil }
+            return boxes(in: data, range: entriesStart..<stsd.end).first {
+                $0.type == "avc1" || $0.type == "avc3"
+            }
+        }
+        let nalLengthSize: Int? = videoSampleEntry.flatMap { entry in
+            // VisualSampleEntry has 78 fixed bytes before its child boxes.
+            let childStart = entry.payloadOffset + 78
+            guard childStart <= entry.end,
+                  let avcC = boxes(in: data, range: childStart..<entry.end)
+                    .first(where: { $0.type == "avcC" }),
+                  avcC.payloadOffset + 5 <= avcC.end else {
+                return nil
+            }
+            return Int(data[avcC.payloadOffset + 4] & 0x03) + 1
+        }
         return VideoTrackMetadata(
             trackID: videoID,
             defaultSampleFlags: defaultFlags,
+            defaultSampleSize: defaultSize,
+            nalLengthSize: nalLengthSize,
             width: dimensions.0,
             height: dimensions.1
         )
+    }
+
+    private struct H264SampleAccessPoint {
+        let isIDR: Bool?
+        let nalTypes: [UInt8]
+        let reason: String
+    }
+
+    /// Verify the first video sample's actual AVC NAL units. MP4 sample flags can
+    /// incorrectly label an inter-predicted sample as a random-access point.
+    private static func firstH264SampleAccessPoint(
+        in data: Data,
+        videoTrackID: UInt32?,
+        nalLengthSize: Int?,
+        defaultSampleSize: UInt32?
+    ) -> H264SampleAccessPoint {
+        guard let videoTrackID else {
+            return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "video_track_unknown")
+        }
+        guard let nalLengthSize, (1...4).contains(nalLengthSize) else {
+            return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "avcc_nal_length_unavailable")
+        }
+
+        let top = boxes(in: data, range: 0..<data.count)
+        for moof in top where moof.type == "moof" {
+            for traf in childBoxes(moof, in: data) where traf.type == "traf" {
+                let children = childBoxes(traf, in: data)
+                guard let tfhd = children.first(where: { $0.type == "tfhd" }),
+                      readUInt32(data, at: tfhd.payloadOffset + 4) == videoTrackID else {
+                    continue
+                }
+                let tfhdFlags = readUInt24(data, at: tfhd.payloadOffset + 1) ?? 0
+                var tfhdCursor = tfhd.payloadOffset + 8
+                var baseDataOffset = moof.offset
+                var sampleSize = defaultSampleSize
+
+                if (tfhdFlags & 0x000001) != 0 {
+                    guard let rawBase = readUInt64(data, at: tfhdCursor),
+                          rawBase <= UInt64(Int.max) else {
+                        return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "tfhd_base_offset_invalid")
+                    }
+                    baseDataOffset = Int(rawBase)
+                    tfhdCursor += 8
+                }
+                if (tfhdFlags & 0x000002) != 0 { tfhdCursor += 4 }
+                if (tfhdFlags & 0x000008) != 0 { tfhdCursor += 4 }
+                if (tfhdFlags & 0x000010) != 0 {
+                    sampleSize = readUInt32(data, at: tfhdCursor)
+                    tfhdCursor += 4
+                }
+                if (tfhdFlags & 0x000020) != 0 { tfhdCursor += 4 }
+
+                guard let trun = children.first(where: { $0.type == "trun" }),
+                      let sampleCount = readUInt32(data, at: trun.payloadOffset + 4),
+                      sampleCount > 0 else {
+                    return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "video_trun_missing")
+                }
+                let trunFlags = readUInt24(data, at: trun.payloadOffset + 1) ?? 0
+                var trunCursor = trun.payloadOffset + 8
+                var sampleStart: Int?
+                if (trunFlags & 0x000001) != 0 {
+                    guard let rawOffset = readUInt32(data, at: trunCursor) else {
+                        return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "trun_data_offset_invalid")
+                    }
+                    let relativeOffset = Int(Int32(bitPattern: rawOffset))
+                    let (absoluteOffset, overflow) = baseDataOffset.addingReportingOverflow(relativeOffset)
+                    guard !overflow else {
+                        return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "trun_data_offset_overflow")
+                    }
+                    sampleStart = absoluteOffset
+                    trunCursor += 4
+                }
+                if (trunFlags & 0x000004) != 0 { trunCursor += 4 }
+                if (trunFlags & 0x000100) != 0 { trunCursor += 4 }
+                if (trunFlags & 0x000200) != 0 {
+                    sampleSize = readUInt32(data, at: trunCursor)
+                }
+
+                guard let sizeValue = sampleSize,
+                      sizeValue > 0,
+                      sizeValue <= UInt32(data.count),
+                      let firstSampleOffset = sampleStart ?? top.first(where: { $0.type == "mdat" })?.payloadOffset else {
+                    return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "first_video_sample_bounds_unavailable")
+                }
+                let size = Int(sizeValue)
+                let (sampleEnd, overflow) = firstSampleOffset.addingReportingOverflow(size)
+                guard !overflow,
+                      top.contains(where: {
+                          $0.type == "mdat" &&
+                          firstSampleOffset >= $0.payloadOffset &&
+                          sampleEnd <= $0.end
+                      }) else {
+                    return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "first_video_sample_outside_mdat")
+                }
+
+                var cursor = firstSampleOffset
+                var nalTypes: [UInt8] = []
+                while cursor < sampleEnd {
+                    guard cursor + nalLengthSize <= sampleEnd else {
+                        return H264SampleAccessPoint(isIDR: nil, nalTypes: nalTypes, reason: "nal_length_truncated")
+                    }
+                    var nalSize = 0
+                    for _ in 0..<nalLengthSize {
+                        nalSize = (nalSize << 8) | Int(data[cursor])
+                        cursor += 1
+                    }
+                    guard nalSize > 0, nalSize <= sampleEnd - cursor else {
+                        return H264SampleAccessPoint(isIDR: nil, nalTypes: nalTypes, reason: "nal_payload_invalid")
+                    }
+                    let nalType = data[cursor] & 0x1F
+                    nalTypes.append(nalType)
+                    if nalType == 5 {
+                        return H264SampleAccessPoint(isIDR: true, nalTypes: nalTypes, reason: "idr_nal_type_5")
+                    }
+                    cursor += nalSize
+                }
+                return H264SampleAccessPoint(
+                    isIDR: false,
+                    nalTypes: nalTypes,
+                    reason: "first_sample_has_no_idr"
+                )
+            }
+        }
+        return H264SampleAccessPoint(isIDR: nil, nalTypes: [], reason: "video_traf_not_found")
     }
 
     private static func videoSampleCount(in data: Data, videoTrackID: UInt32?) -> UInt32? {
@@ -1094,7 +1277,9 @@ final class MSECaptureStore {
         _ data: Data,
         sequence: Int,
         videoTrackID: UInt32?,
-        trexDefaultFlags: UInt32?
+        trexDefaultFlags: UInt32?,
+        nalLengthSize: Int?,
+        defaultSampleSize: UInt32?
     ) -> [String: String] {
         let top = boxes(in: data, range: 0..<data.count)
         let moofs = top.filter { $0.type == "moof" }
@@ -1103,6 +1288,12 @@ final class MSECaptureStore {
             in: data,
             videoTrackID: videoTrackID,
             trexDefaultFlags: trexDefaultFlags
+        )
+        let h264Access = firstH264SampleAccessPoint(
+            in: data,
+            videoTrackID: videoTrackID,
+            nalLengthSize: nalLengthSize,
+            defaultSampleSize: defaultSampleSize
         )
         var trafDescriptions: [String] = []
         var missingTFDT = false
@@ -1143,6 +1334,9 @@ final class MSECaptureStore {
             "videoFirstSampleFlags": access.flags.map { String($0) } ?? "unknown",
             "videoFirstSampleFlagsSource": access.source,
             "videoFirstSampleSync": access.isSync.map { String($0) } ?? "unknown",
+            "videoFirstSampleH264IDR": h264Access.isIDR.map { String($0) } ?? "unknown",
+            "videoFirstSampleNALTypes": h264Access.nalTypes.prefix(12).map { String($0) }.joined(separator: ","),
+            "videoFirstSampleH264Check": h264Access.reason,
             "missingTFDT": String(missingTFDT)
         ]
     }
