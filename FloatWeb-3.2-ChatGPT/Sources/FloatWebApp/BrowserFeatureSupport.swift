@@ -147,12 +147,17 @@ enum BrowserFeatureStore {
         try {
           new MutationObserver(records => {
             records.forEach(record => record.addedNodes.forEach(node => {
-              if (!node || node.tagName !== "IFRAME" || !window.__floatWebLastFontConfig) return;
-              const send = () => {
-                try { node.contentWindow.postMessage({ __floatwebFontConfig: window.__floatWebLastFontConfig }, "*"); } catch (_) {}
-              };
-              node.addEventListener("load", send, { once: true });
-              send();
+              if (!node || !window.__floatWebLastFontConfig) return;
+              const frames = node.tagName === "IFRAME"
+                ? [node]
+                : (node.querySelectorAll ? Array.from(node.querySelectorAll("iframe")) : []);
+              frames.forEach(frame => {
+                const send = () => {
+                  try { frame.contentWindow.postMessage({ __floatwebFontConfig: window.__floatWebLastFontConfig }, "*"); } catch (_) {}
+                };
+                frame.addEventListener("load", send, { once: true });
+                send();
+              });
             }));
           }).observe(document.documentElement, { childList: true, subtree: true });
         } catch (_) {}
