@@ -1627,8 +1627,12 @@ extension BrowserViewController: WKNavigationDelegate {
         preferences: WKWebpagePreferences,
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
-        let targetURL = navigationAction.request.url ?? webView.url
-        preferences.preferredContentMode = BrowserFeatureStore.desktopMode(for: targetURL) ? .desktop : .mobile
+        // Apply the per-site mode to top-level navigations and new windows only.
+        // Keep embedded player frames on WebKit's recommended mode.
+        if navigationAction.targetFrame?.isMainFrame != false {
+            let targetURL = navigationAction.request.url ?? webView.url
+            preferences.preferredContentMode = BrowserFeatureStore.desktopMode(for: targetURL) ? .desktop : .mobile
+        }
         self.webView(webView, decidePolicyFor: navigationAction) { policy in
             decisionHandler(policy, preferences)
         }
