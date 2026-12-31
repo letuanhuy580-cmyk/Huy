@@ -14,6 +14,11 @@ final class QRCodeViewController: UIViewController {
         fatalError("init(coder:) is not supported")
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        BrowserFontManager.apply(to: view)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Mã QR trang web"
