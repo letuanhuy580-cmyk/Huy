@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import ObjectiveC
 
 /// Per-site presentation preferences and global built-in extension switches.
 enum BrowserFeatureStore {
@@ -7,6 +8,20 @@ enum BrowserFeatureStore {
     static let darkWebsitesKey = "floatweb.extension.darkWebsites"
     static let typographyKey = "floatweb.extension.typography"
     static let popupProtectionKey = "floatweb.popup.block.default"
+    static let appFontNameKey = "floatweb.browser.appFontName"
+
+    /// One shared family name for all native FloatWeb controls and every website.
+    static var appFontName: String {
+        defaults.string(forKey: appFontNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    static func setAppFontName(_ name: String) {
+        let cleaned = String(name
+            .filter { !$0.isNewline && !$0.isWhitespace || $0 == " " }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .prefix(80))
+        defaults.set(cleaned, forKey: appFontNameKey)
+    }
 
     static var darkWebsitesEnabled: Bool {
         defaults.object(forKey: darkWebsitesKey) as? Bool ?? false
@@ -35,26 +50,6 @@ enum BrowserFeatureStore {
         defaults.set(enabled, forKey: key)
     }
 
-    static let fontChoices: [(id: String, title: String, css: String)] = [
-        ("system", "Mặc định hệ thống", "-apple-system, BlinkMacSystemFont, sans-serif"),
-        ("arial", "Arial", "Arial, Helvetica, sans-serif"),
-        ("verdana", "Verdana", "Verdana, Geneva, sans-serif"),
-        ("georgia", "Georgia", "Georgia, serif"),
-        ("times", "Times New Roman", "\"Times New Roman\", Times, serif"),
-        ("mono", "Monospace", "ui-monospace, SFMono-Regular, Menlo, monospace")
-    ]
-
-    static func fontChoice(for url: URL?) -> String {
-        guard let key = siteKey("floatweb.font", for: url) else { return "system" }
-        return defaults.string(forKey: key) ?? "system"
-    }
-
-    static func setFontChoice(_ choice: String, for url: URL?) {
-        guard fontChoices.contains(where: { $0.id == choice }),
-              let key = siteKey("floatweb.font", for: url) else { return }
-        defaults.set(choice, forKey: key)
-    }
-
     static func textScale(for url: URL?) -> Double {
         guard let key = siteKey("floatweb.textScale", for: url) else { return 1 }
         let value = defaults.double(forKey: key)
@@ -67,11 +62,11 @@ enum BrowserFeatureStore {
     }
 
     static func pageEnhancementScript(for url: URL?) -> String {
-        let choice = fontChoices.first(where: { $0.id == fontChoice(for: url) }) ?? fontChoices[0]
         let config: [String: Any] = [
             "dark": darkWebsitesEnabled,
             "typography": typographyEnabled,
-            "font": choice.css,
+            "font": appFontName,
+            "fontEnabled": !appFontName.isEmpty,
             "scale": textScale(for: url)
         ]
         let data = (try? JSONSerialization.data(withJSONObject: config, options: [.fragmentsAllowed])) ?? Data("{}".utf8)
@@ -89,9 +84,9 @@ enum BrowserFeatureStore {
           const rules = [];
           if (cfg.typography) {
             rules.push("html{font-size:" + (100 * cfg.scale) + "% !important}");
-            if (cfg.font && !cfg.font.startsWith("-apple-system")) {
-              rules.push("body,body p,body li,body input,body textarea,body button{font-family:" + cfg.font + " !important}");
-            }
+          }
+          if (cfg.fontEnabled && cfg.font) {
+            rules.push("html,body,body *{font-family:" + JSON.stringify(cfg.font) + ",-apple-system,BlinkMacSystemFont,sans-serif !important}");
           }
           if (cfg.dark) {
             rules.push("html{background:#15171b !important;filter:invert(1) hue-rotate(180deg) !important}");
@@ -99,9 +94,67 @@ enum BrowserFeatureStore {
           }
           style.textContent = rules.join("\\n");
           window.dispatchEvent(new Event("floatweb:appearanceChanged"));
+          try {
+            document.querySelectorAll("iframe").forEach(frame => {
+              frame.contentWindow && frame.contentWindow.postMessage({ __floatwebFontConfig: cfg }, "*");
+            });
+          } catch (_) {}
         })();
         """
     }
+
+    /// Injected into every main frame and iframe so a single global font preference
+    /// can be relayed into cross-origin embedded players without reading their content.
+    static let webFontBridgeScript = #"""
+    (() => {
+      if (window.__floatWebFontBridgeInstalled) return;
+      window.__floatWebFontBridgeInstalled = true;
+      const apply = cfg => {
+        if (!cfg || typeof cfg !== "object") return;
+        let style = document.getElementById("floatweb-browser-enhancements");
+        if (!style) {
+          style = document.createElement("style");
+          style.id = "floatweb-browser-enhancements";
+          (document.head || document.documentElement).appendChild(style);
+        }
+        const rules = [];
+        if (cfg.typography) rules.push("html{font-size:" + (100 * cfg.scale) + "% !important}");
+        if (cfg.fontEnabled && cfg.font) {
+          rules.push("html,body,body *{font-family:" + JSON.stringify(cfg.font) + ",-apple-system,BlinkMacSystemFont,sans-serif !important}");
+        }
+        if (cfg.dark) {
+          rules.push("html{background:#15171b !important;filter:invert(1) hue-rotate(180deg) !important}");
+          rules.push("img,video,canvas,iframe,svg,picture{filter:invert(1) hue-rotate(180deg) !important}");
+        }
+        style.textContent = rules.join("\\n");
+        try {
+          document.querySelectorAll("iframe").forEach(frame => {
+            frame.contentWindow && frame.contentWindow.postMessage({ __floatwebFontConfig: cfg }, "*");
+          });
+        } catch (_) {}
+      };
+      window.addEventListener("message", event => {
+        const data = event && event.data;
+        if (data && data.__floatwebFontConfig) apply(data.__floatwebFontConfig);
+      });
+      try {
+        new MutationObserver(records => {
+          records.forEach(record => record.addedNodes.forEach(node => {
+            if (node && node.tagName === "IFRAME" && window.__floatWebLastFontConfig) {
+              node.addEventListener("load", () => {
+                try { node.contentWindow.postMessage({ __floatwebFontConfig: window.__floatWebLastFontConfig }, "*"); } catch (_) {}
+              }, { once: true });
+            }
+          }));
+        }).observe(document.documentElement, { childList: true, subtree: true });
+      } catch (_) {}
+      const receive = apply;
+      window.__floatWebApplyFontConfig = cfg => {
+        window.__floatWebLastFontConfig = cfg;
+        receive(cfg);
+      };
+    })();
+    """#
 
     static let readerModeScript = #"""
     (() => {
@@ -134,10 +187,88 @@ enum BrowserFeatureStore {
     """#
 }
 
+/// Changes the font of native FloatWeb controls while preserving each control's
+/// original point size and bold/italic traits. WKWebView internals are deliberately skipped.
+private var floatWebOriginalFontAssociationKey: UInt8 = 0
+
+enum BrowserFontManager {
+    static func resolvedFont(named familyName: String, matching template: UIFont) -> UIFont? {
+        let name = familyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+
+        let direct = UIFont(name: name, size: template.pointSize)
+        let family = UIFont.familyNames.first {
+            $0.localizedCaseInsensitiveCompare(name) == .orderedSame
+        }
+        let familyFace = family.flatMap { familyName -> String? in
+            let faces = UIFont.fontNames(forFamilyName: familyName)
+            return faces.first(where: { $0.localizedCaseInsensitiveContains("regular") }) ?? faces.first
+        }
+        guard let base = direct ?? familyFace.flatMap({ UIFont(name: $0, size: template.pointSize) }) else {
+            return nil
+        }
+        let traits = template.fontDescriptor.symbolicTraits.intersection([.traitBold, .traitItalic])
+        guard !traits.isEmpty,
+              let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else { return base }
+        return UIFont(descriptor: descriptor, size: template.pointSize)
+    }
+
+    static var isAppFontAvailable: Bool {
+        let family = BrowserFeatureStore.appFontName
+        guard !family.isEmpty else { return true }
+        return resolvedFont(named: family, matching: .systemFont(ofSize: 14)) != nil
+    }
+
+    static func apply(to root: UIView) {
+        if root is WKWebView { return }
+        if let label = root as? UILabel { applyFont(to: label) }
+        if let field = root as? UITextField { applyFont(to: field) }
+        if let textView = root as? UITextView { applyFont(to: textView) }
+        root.subviews.forEach(apply(to:))
+    }
+
+    static func applyToVisibleAppWindows() {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\\.windows)
+        windows.forEach(apply(to:))
+    }
+
+    private static func originalFont(for view: UIView, current: UIFont) -> UIFont {
+        if let saved = objc_getAssociatedObject(view, &floatWebOriginalFontAssociationKey) as? UIFont {
+            return saved
+        }
+        objc_setAssociatedObject(view, &floatWebOriginalFontAssociationKey, current, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return current
+    }
+
+    private static func applyFont(to label: UILabel) {
+        let original = originalFont(for: label, current: label.font)
+        applyFont(named: BrowserFeatureStore.appFontName, original: original) { label.font = $0 }
+    }
+
+    private static func applyFont(to field: UITextField) {
+        let original = originalFont(for: field, current: field.font ?? .systemFont(ofSize: 16))
+        applyFont(named: BrowserFeatureStore.appFontName, original: original) { field.font = $0 }
+    }
+
+    private static func applyFont(to textView: UITextView) {
+        let original = originalFont(for: textView, current: textView.font ?? .systemFont(ofSize: 16))
+        applyFont(named: BrowserFeatureStore.appFontName, original: original) { textView.font = $0 }
+    }
+
+    private static func applyFont(named name: String, original: UIFont, set: (UIFont) -> Void) {
+        guard !name.isEmpty else { set(original); return }
+        if let font = resolvedFont(named: name, matching: original) { set(font) }
+        else { set(original) }
+    }
+}
+
 /// Built-in website enhancements. These are app-managed WKWebView features,
 /// not installable Safari .appex bundles.
 final class BrowserExtensionsViewController: UITableViewController {
     private enum Feature: Int, CaseIterable {
+        case appFontName
         case darkWebsites
         case typography
         case popupProtection
@@ -162,6 +293,11 @@ final class BrowserExtensionsViewController: UITableViewController {
         })
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        BrowserFontManager.apply(to: view)
+    }
+
     override func numberOfSections(in tableView: UITableView) -> Int { 1 }
 
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -173,7 +309,7 @@ final class BrowserExtensionsViewController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        "Các tiện ích này chạy trong FloatWeb và có thể bật/tắt tại đây. Đây chưa phải hệ thống cài trực tiếp các gói Safari Extension (.appex). Bộ quét media hoạt động cùng trình duyệt; website có DRM hoặc luồng MSE tách nhiều track vẫn có thể không truyền được."
+        "Nhập tên font một lần để áp dụng cho giao diện FloatWeb và tất cả website. Hãy dùng tên family font có trong iOS hoặc được đóng gói trong app; tên font không tự cài thêm file font. Các tiện ích bên dưới chạy trong FloatWeb, chưa phải Safari Extension (.appex)."
     }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
@@ -186,6 +322,21 @@ final class BrowserExtensionsViewController: UITableViewController {
         content.secondaryTextProperties.color = .secondaryLabel
 
         switch feature {
+        case .appFontName:
+            content.text = "Font chữ cho app + website"
+            content.secondaryText = "Một tên font dùng chung toàn bộ FloatWeb và mọi trang web."
+            content.image = UIImage(systemName: "textformat")
+            let field = UITextField(frame: CGRect(x: 0, y: 0, width: 150, height: 36))
+            field.borderStyle = .roundedRect
+            field.placeholder = "Nhập tên font"
+            field.text = BrowserFeatureStore.appFontName
+            field.autocapitalizationType = .words
+            field.autocorrectionType = .no
+            field.clearButtonMode = .whileEditing
+            field.returnKeyType = .done
+            field.delegate = self
+            field.accessibilityLabel = "Tên font dùng cho toàn ứng dụng và website"
+            cell.accessoryView = field
         case .darkWebsites:
             content.text = "Chế độ tối cho website"
             content.secondaryText = "Làm tối nền và đảo màu ảnh/video để dễ đọc ban đêm."
@@ -214,6 +365,16 @@ final class BrowserExtensionsViewController: UITableViewController {
 
         cell.contentConfiguration = content
         return cell
+    }
+
+    private func textFieldDidEndEditing(_ textField: UITextField) {
+        BrowserFeatureStore.setAppFontName(textField.text ?? "")
+        onChanged?()
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        textField.resignFirstResponder()
+        return true
     }
 
     private func makeSwitch(isOn: Bool, key: String) -> UISwitch {
