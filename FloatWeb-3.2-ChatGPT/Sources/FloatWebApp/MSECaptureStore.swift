@@ -580,9 +580,10 @@ final class MSECaptureStore {
                 if lhsVietnamese != rhsVietnamese { return lhsVietnamese }
                 return lhs.label.localizedCaseInsensitiveCompare(rhs.label) == .orderedAscending
             }
+            // Only advertise an explicit website-selected/default track as
+            // the default rendition. Do not silently turn an unselected website
+            // subtitle into the TV's default subtitle just because it is the only track.
             let preferredDefault = orderedTracks.first(where: { $0.isDefault })?.id
-                ?? orderedTracks.first(where: { $0.language.lowercased().hasPrefix("vi") })?.id
-                ?? orderedTracks.first?.id
             var master = ["#EXTM3U", "#EXT-X-VERSION:7"]
             var addedTrackCount = 0
             var activeSubtitleFileNames = Set<String>()
@@ -596,7 +597,10 @@ final class MSECaptureStore {
                     "#EXT-X-TARGETDURATION:\(targetDuration)",
                     "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
                 ]
-                if first.discontinuityBefore { subtitleLines.append("#EXT-X-DISCONTINUITY") }
+                // Match the video playlist's first-segment discontinuity exactly.
+                // The leading discontinuity is already represented by
+                // windowDiscontinuitySequence; repeating the tag here would make
+                // this subtitle rendition one discontinuity ahead of the video.
                 for (index, segment) in current.enumerated() {
                     if index > 0 && segment.discontinuityBefore {
                         subtitleLines.append("#EXT-X-DISCONTINUITY")
@@ -648,7 +652,7 @@ final class MSECaptureStore {
                     "GROUP-ID=\"floatweb-subs\"",
                     "NAME=\"\(Self.hlsAttribute(track.label))\"",
                     "LANGUAGE=\"\(Self.hlsAttribute(track.language.isEmpty ? "und" : track.language))\"",
-                    "AUTOSELECT=YES",
+                    "AUTOSELECT=\(track.id == preferredDefault ? "YES" : "NO")",
                     "DEFAULT=\(track.id == preferredDefault ? "YES" : "NO")",
                     "URI=\"\(playlistName)\""
                 ]
