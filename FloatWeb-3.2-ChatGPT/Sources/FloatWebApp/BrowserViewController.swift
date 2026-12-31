@@ -728,7 +728,7 @@ final class BrowserViewController: UIViewController {
     private func saveCurrentPageAsPDF() {
         guard let webView = activeTab?.webView else { return }
         showNotice("Đang tạo PDF…", seconds: 8)
-        webView.createPDF(configuration: nil) { [weak self] result in
+        webView.createPDF(configuration: WKPDFConfiguration()) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
