@@ -95,11 +95,22 @@ struct CapturedStream {
     }
 }
 
+/// A privacy-safe summary of a media source. Full URLs and query tokens are never shown in the scanner UI.
+struct MediaScanItem {
+    let kind: String
+    let sourceHost: String
+    let pageHost: String
+    let detail: String
+    let order: Int
+}
+
 /// Streams are isolated by web view AND by the frame that reported them.
 /// A player in one iframe must never borrow an unrelated iframe's ad or manifest.
 final class StreamRegistry {
     private var streams: [ObjectIdentifier: [CapturedStream]] = [:]
+    private var mseReports: [ObjectIdentifier: [MediaScanItem]] = [:]
     private var counter = 0
+    private var scanCounter = 0
     private let limit = 120
 
     func add(_ body: [String: Any], type: String, from webView: WKWebView, frameURL: URL? = nil) {
@@ -111,6 +122,23 @@ final class StreamRegistry {
                 "mime": body["mime"] as? String ?? ""
             ]
             if let bytes = body["bytes"] { fields["firstAppendBytes"] = String(describing: bytes) }
+            let mime = body["mime"] as? String ?? "MIME chưa rõ"
+            let kind = body["kind"] as? String ?? "source_buffer"
+            let key = ObjectIdentifier(webView)
+            scanCounter += 1
+            let item = MediaScanItem(
+                kind: "MediaSource · \(kind)",
+                sourceHost: "Luồng nội bộ",
+                pageHost: page?.host ?? "khung trang chưa rõ",
+                detail: [mime, fields["firstAppendBytes"].map { "\($0) byte đầu tiên" }].compactMap { $0 }.joined(separator: " · "),
+                order: scanCounter
+            )
+            var reports = mseReports[key] ?? []
+            if !reports.contains(where: { $0.kind == item.kind && $0.pageHost == item.pageHost && $0.detail == item.detail }) {
+                reports.append(item)
+                if reports.count > 80 { reports.removeFirst(reports.count - 80) }
+                mseReports[key] = reports
+            }
             DispatchQueue.main.async {
                 AirPlayDiagnostics.shared.record(event: "cast.mse_source_buffer", fields: fields)
             }
@@ -164,6 +192,36 @@ final class StreamRegistry {
             list.remove(at: removable)
         }
         streams[key] = list
+        scanCounter += 1
+        let kind: String
+        if entry.isDASHManifest {
+            kind = "DASH manifest"
+        } else if entry.isDirectMedia {
+            kind = "Media trực tiếp (MP4/video)"
+        } else if entry.text != nil && entry.isMaster {
+            kind = "HLS master playlist"
+        } else if entry.text != nil {
+            kind = entry.isLive ? "HLS trực tiếp" : "HLS playlist"
+        } else {
+            kind = "Nguồn media chưa phân loại"
+        }
+        let detailParts = [
+            entry.duration > 0 ? "Thời lượng \(String(format: "%.1f", entry.duration)) giây" : nil,
+            entry.isLive ? "Live" : nil,
+            entry.hasFairPlay ? "Có FairPlay/DRM" : nil,
+            entry.isUsablePlaylist ? "Playlist đã đọc được" : nil
+        ].compactMap { $0 }
+        var reports = mseReports[key] ?? []
+        reports.removeAll { $0.kind == kind && $0.sourceHost == (entry.url?.host ?? "nguồn nội bộ") && $0.pageHost == (page?.host ?? "khung trang chưa rõ") }
+        reports.append(MediaScanItem(
+            kind: kind,
+            sourceHost: entry.url?.host ?? "nguồn nội bộ",
+            pageHost: page?.host ?? "khung trang chưa rõ",
+            detail: detailParts.isEmpty ? "Đã phát hiện địa chỉ media" : detailParts.joined(separator: " · "),
+            order: scanCounter
+        ))
+        if reports.count > 80 { reports.removeFirst(reports.count - 80) }
+        mseReports[key] = reports
 
         if type == "dash" {
             DispatchQueue.main.async {
@@ -176,7 +234,14 @@ final class StreamRegistry {
     }
 
     func reset(for webView: WKWebView) {
-        streams[ObjectIdentifier(webView)] = nil
+        let key = ObjectIdentifier(webView)
+        streams[key] = nil
+        mseReports[key] = nil
+    }
+
+    /// Returns source types seen across all frames in this web view without exposing signed URLs.
+    func scanItems(for webView: WKWebView) -> [MediaScanItem] {
+        mseReports[ObjectIdentifier(webView)] ?? []
     }
 
     func playlistTexts(for webView: WKWebView, pageURL: URL? = nil) -> [String: String] {
