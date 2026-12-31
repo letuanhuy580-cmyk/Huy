@@ -488,8 +488,10 @@ final class MSECaptureStore {
         let activeSegments = segments.filter { $0.initializationName == activeInitializationName }
         let current = Array(activeSegments.suffix(24))
         let omittedPrefixCount = max(0, activeSegments.count - current.count)
+        let leadingDiscontinuityCount = current.first?.discontinuityBefore == true ? 1 : 0
         let windowDiscontinuitySequence = discontinuitySequenceNumber +
-            activeSegments.prefix(omittedPrefixCount).filter { $0.discontinuityBefore }.count
+            activeSegments.prefix(omittedPrefixCount).filter { $0.discontinuityBefore }.count +
+            leadingDiscontinuityCount
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
@@ -512,7 +514,10 @@ final class MSECaptureStore {
             "#EXT-X-TARGETDURATION:\(targetDuration)",
             "#EXT-X-MEDIA-SEQUENCE:\(first.sequence)"
         ]
-        if first.discontinuityBefore { playlist.append("#EXT-X-DISCONTINUITY") }
+        // A discontinuity before the first listed segment has no preceding
+        // segment in this playlist. Represent it in DISCONTINUITY-SEQUENCE instead
+        // of emitting a leading EXT-X-DISCONTINUITY, which can confuse a freshly
+        // reloaded AVPlayerItem after an MSE source-generation handoff.
         playlist.append("#EXT-X-MAP:URI=\"\(first.initializationName)\"")
         var files: [String: URL] = [first.initializationName: firstMapURL]
         var currentMapName = first.initializationName
