@@ -16,10 +16,7 @@ enum BrowserFeatureStore {
     }
 
     static func setAppFontName(_ name: String) {
-        let cleaned = String(name
-            .filter { !$0.isNewline && !$0.isWhitespace || $0 == " " }
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .prefix(80))
+        let cleaned = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
         defaults.set(cleaned, forKey: appFontNameKey)
     }
 
@@ -94,6 +91,8 @@ enum BrowserFeatureStore {
           }
           style.textContent = rules.join("\\n");
           window.dispatchEvent(new Event("floatweb:appearanceChanged"));
+          window.__floatWebLastFontConfig = cfg;
+          if (typeof window.__floatWebApplyFontConfig === "function") window.__floatWebApplyFontConfig(cfg);
           try {
             document.querySelectorAll("iframe").forEach(frame => {
               frame.contentWindow && frame.contentWindow.postMessage({ __floatwebFontConfig: cfg }, "*");
@@ -135,7 +134,10 @@ enum BrowserFeatureStore {
       };
       window.addEventListener("message", event => {
         const data = event && event.data;
-        if (data && data.__floatwebFontConfig) apply(data.__floatwebFontConfig);
+        if (data && data.__floatwebFontConfig) {
+          window.__floatWebLastFontConfig = data.__floatwebFontConfig;
+          apply(data.__floatwebFontConfig);
+        }
       });
       try {
         new MutationObserver(records => {
@@ -207,7 +209,7 @@ enum BrowserFontManager {
         guard let base = direct ?? familyFace.flatMap({ UIFont(name: $0, size: template.pointSize) }) else {
             return nil
         }
-        let traits = template.fontDescriptor.symbolicTraits.intersection([.traitBold, .traitItalic])
+        let traits = template.fontDescriptor.symbolicTraits.intersection(.traitBold.union(.traitItalic))
         guard !traits.isEmpty,
               let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else { return base }
         return UIFont(descriptor: descriptor, size: template.pointSize)
@@ -224,14 +226,14 @@ enum BrowserFontManager {
         if let label = root as? UILabel { applyFont(to: label) }
         if let field = root as? UITextField { applyFont(to: field) }
         if let textView = root as? UITextView { applyFont(to: textView) }
-        root.subviews.forEach(apply(to:))
+        root.subviews.forEach { apply(to: $0) }
     }
 
     static func applyToVisibleAppWindows() {
         let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .flatMap(\\.windows)
-        windows.forEach(apply(to:))
+            .flatMap(\.windows)
+        windows.forEach { apply(to: $0) }
     }
 
     private static func originalFont(for view: UIView, current: UIFont) -> UIFont {
@@ -266,7 +268,7 @@ enum BrowserFontManager {
 
 /// Built-in website enhancements. These are app-managed WKWebView features,
 /// not installable Safari .appex bundles.
-final class BrowserExtensionsViewController: UITableViewController {
+final class BrowserExtensionsViewController: UITableViewController, UITextFieldDelegate {
     private enum Feature: Int, CaseIterable {
         case appFontName
         case darkWebsites
@@ -344,8 +346,8 @@ final class BrowserExtensionsViewController: UITableViewController {
             let toggle = makeSwitch(isOn: BrowserFeatureStore.darkWebsitesEnabled, key: BrowserFeatureStore.darkWebsitesKey)
             cell.accessoryView = toggle
         case .typography:
-            content.text = "Tùy chỉnh kiểu chữ"
-            content.secondaryText = "Dùng font và cỡ chữ riêng cho từng website."
+            content.text = "Tùy chỉnh cỡ chữ website"
+            content.secondaryText = "Cỡ chữ riêng cho từng website; font chung được nhập ở dòng đầu."
             content.image = UIImage(systemName: "textformat")
             let toggle = makeSwitch(isOn: BrowserFeatureStore.typographyEnabled, key: BrowserFeatureStore.typographyKey)
             cell.accessoryView = toggle
@@ -367,7 +369,7 @@ final class BrowserExtensionsViewController: UITableViewController {
         return cell
     }
 
-    private func textFieldDidEndEditing(_ textField: UITextField) {
+    func textFieldDidEndEditing(_ textField: UITextField) {
         BrowserFeatureStore.setAppFontName(textField.text ?? "")
         onChanged?()
     }
