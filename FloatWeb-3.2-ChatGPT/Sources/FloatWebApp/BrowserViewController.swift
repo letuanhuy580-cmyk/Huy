@@ -393,6 +393,7 @@ final class BrowserViewController: UIViewController {
         updateControls()
         observeActiveTab(tab)
         applyAutoPiPPreference(to: tab.webView)
+        applyPageEnhancements(to: tab.webView)
     }
 
     private func observeActiveTab(_ tab: BrowserTab) {
@@ -560,8 +561,20 @@ final class BrowserViewController: UIViewController {
             UIAction(title: "Tìm trong trang", image: UIImage(systemName: "magnifyingglass"), attributes: needsPage) { [weak self] _ in
                 self?.findInPage()
             },
-            zoomMenu()
+            zoomMenu(),
+            fontMenu(),
+            textSizeMenu()
         ]
+        if currentWebURL != nil {
+            let desktopEnabled = BrowserFeatureStore.desktopMode(for: currentWebURL)
+            pageItems.append(UIAction(
+                title: desktopEnabled ? "Dùng website di động" : "Yêu cầu website máy tính",
+                image: UIImage(systemName: "desktopcomputer"),
+                state: desktopEnabled ? .on : .off
+            ) { [weak self] _ in
+                self?.toggleDesktopMode()
+            })
+        }
         if let host = activeTab?.webView.url?.host?.lowercased(), !host.isEmpty {
             let blocked = popupBlockingEnabled(for: host)
             pageItems.append(UIAction(
@@ -588,7 +601,25 @@ final class BrowserViewController: UIViewController {
             })
         }
 
+        let utilityItems: [UIMenuElement] = [
+            UIAction(title: "Trình đọc", image: UIImage(systemName: "text.book.closed"), attributes: needsPage) { [weak self] _ in
+                self?.openReaderMode()
+            },
+            UIAction(title: "Dịch trang sang tiếng Việt", image: UIImage(systemName: "translate"), attributes: needsPage) { [weak self] _ in
+                self?.translateCurrentPage()
+            },
+            UIAction(title: "Lưu trang thành PDF", image: UIImage(systemName: "doc.richtext"), attributes: needsPage) { [weak self] _ in
+                self?.saveCurrentPageAsPDF()
+            },
+            UIAction(title: "Tạo mã QR", image: UIImage(systemName: "qrcode"), attributes: needsPage) { [weak self] _ in
+                self?.showQRCode()
+            }
+        ]
+
         let settingsItems: [UIMenuElement] = [
+            UIAction(title: "Tiện ích", image: UIImage(systemName: "puzzlepiece.extension")) { [weak self] _ in
+                self?.showExtensions()
+            },
             UIAction(
                 title: "Cài đặt · Truyền ẩn: \(HiddenAirPlayMode.current.title)",
                 image: UIImage(systemName: "gearshape")
@@ -597,7 +628,7 @@ final class BrowserViewController: UIViewController {
             }
         ]
 
-        return [tabItems, pageItems, videoItems, settingsItems].map { UIMenu(options: .displayInline, children: $0) }
+        return [tabItems, pageItems, videoItems, utilityItems, settingsItems].map { UIMenu(options: .displayInline, children: $0) }
     }
 
     private func zoomMenu() -> UIMenu {
@@ -616,6 +647,133 @@ final class BrowserViewController: UIViewController {
                 }
             ]
         )
+    }
+
+    private func fontMenu() -> UIMenu {
+        let selected = BrowserFeatureStore.fontChoice(for: currentWebURL)
+        let choices = BrowserFeatureStore.fontChoices.map { choice in
+            UIAction(
+                title: choice.title,
+                state: selected == choice.id ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                BrowserFeatureStore.setFontChoice(choice.id, for: self.currentWebURL)
+                if let webView = self.activeTab?.webView {
+                    self.applyPageEnhancements(to: webView)
+                }
+                self.showNotice("Đã đổi font cho website này")
+            }
+        }
+        return UIMenu(
+            title: "Font chữ",
+            image: UIImage(systemName: "textformat"),
+            children: choices
+        )
+    }
+
+    private func textSizeMenu() -> UIMenu {
+        let current = BrowserFeatureStore.textScale(for: currentWebURL)
+        let sizes: [Double] = [0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5]
+        let actions = sizes.map { value in
+            UIAction(
+                title: "\(Int((value * 100).rounded()))%",
+                state: abs(current - value) < 0.02 ? .on : .off
+            ) { [weak self] _ in
+                guard let self else { return }
+                BrowserFeatureStore.setTextScale(value, for: self.currentWebURL)
+                if let webView = self.activeTab?.webView {
+                    self.applyPageEnhancements(to: webView)
+                }
+                self.showNotice("Cỡ chữ \(Int((value * 100).rounded()))%")
+            }
+        }
+        return UIMenu(
+            title: "Cỡ chữ · \(Int((current * 100).rounded()))%",
+            image: UIImage(systemName: "textformat.size"),
+            children: actions
+        )
+    }
+
+    private func toggleDesktopMode() {
+        guard let url = currentWebURL, let webView = activeTab?.webView else { return }
+        let enabled = !BrowserFeatureStore.desktopMode(for: url)
+        BrowserFeatureStore.setDesktopMode(enabled, for: url)
+        showNotice(enabled ? "Đang tải lại ở chế độ máy tính…" : "Đang chuyển về website di động…")
+        webView.reload()
+    }
+
+    private func applyPageEnhancements(to webView: WKWebView) {
+        let script = BrowserFeatureStore.pageEnhancementScript(for: webView.url ?? activeTab?.lastURL)
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    private func openReaderMode() {
+        guard let webView = activeTab?.webView else { return }
+        webView.evaluateJavaScript(BrowserFeatureStore.readerModeScript) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if error != nil {
+                    self.showNotice("Không thể mở trình đọc trên trang này")
+                } else if result as? String == "not-enough-text" {
+                    self.showNotice("Trang này chưa có đủ nội dung văn bản")
+                } else {
+                    self.showNotice(result as? String == "closed" ? "Đã đóng trình đọc" : "Đã mở trình đọc")
+                }
+            }
+        }
+    }
+
+    private func translateCurrentPage() {
+        guard let url = currentWebURL,
+              var components = URLComponents(string: "https://translate.google.com/translate") else { return }
+        components.queryItems = [
+            URLQueryItem(name: "sl", value: "auto"),
+            URLQueryItem(name: "tl", value: "vi"),
+            URLQueryItem(name: "u", value: url.absoluteString)
+        ]
+        guard let target = components.url else { return }
+        createTab(url: target)
+    }
+
+    private func saveCurrentPageAsPDF() {
+        guard let webView = activeTab?.webView else { return }
+        showNotice("Đang tạo PDF…", seconds: 8)
+        webView.createPDF(configuration: nil) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let data):
+                    let host = webView.url?.host ?? "website"
+                    let safeHost = host.replacingOccurrences(of: "/", with: "-")
+                    let destination = DownloadStore.destination(for: "\(safeHost).pdf")
+                    do {
+                        try data.write(to: destination, options: .atomic)
+                        self.showNotice("Đã lưu PDF vào mục Tải về")
+                    } catch {
+                        self.showNotice("Không lưu được PDF")
+                    }
+                case .failure:
+                    self.showNotice("Không thể tạo PDF từ trang này")
+                }
+            }
+        }
+    }
+
+    private func showQRCode() {
+        guard let url = currentWebURL else { return }
+        presentSheet(QRCodeViewController(url: url))
+    }
+
+    private func showExtensions() {
+        let controller = BrowserExtensionsViewController()
+        controller.onChanged = { [weak self] in
+            guard let self else { return }
+            for tab in self.tabs {
+                self.applyPageEnhancements(to: tab.webView)
+            }
+            self.showNotice("Đã cập nhật tiện ích")
+        }
+        presentSheet(controller)
     }
 
     private func stepZoom(by direction: Int) {
@@ -1429,6 +1587,7 @@ extension BrowserViewController: WKNavigationDelegate {
             defaults.set(Array(history.prefix(100)), forKey: "floatweb.history")
         }
         applyAutoPiPPreference(to: webView)
+        applyPageEnhancements(to: webView)
         if webView === activeTab?.webView {
             progressView.progress = 1
             progressView.isHidden = true
@@ -1451,6 +1610,19 @@ extension BrowserViewController: WKNavigationDelegate {
         guard failure.code != NSURLErrorCancelled,
               !(failure.domain == "WebKitErrorDomain" && failure.code == 102) else { return }
         if webView === activeTab?.webView { updateControls(); showNotice("Không tải được trang: \(error.localizedDescription)") }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
+    ) {
+        let targetURL = navigationAction.request.url ?? webView.url
+        preferences.preferredContentMode = BrowserFeatureStore.desktopMode(for: targetURL) ? .desktop : .mobile
+        self.webView(webView, decidePolicyFor: navigationAction) { policy in
+            decisionHandler(policy, preferences)
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
