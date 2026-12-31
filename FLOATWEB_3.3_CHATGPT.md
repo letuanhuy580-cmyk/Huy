@@ -8,7 +8,8 @@ Base commit: `7e704d43078077a85247b701f70f36a5739f0a61`
 ## Browser additions
 
 - Per-site desktop/mobile content mode, selected through `WKWebpagePreferences`.
-- Per-site font selection: system, Arial, Verdana, Georgia, Times New Roman and monospace.
+- One custom font-family name input shared by the entire app and all websites; the setting is sent into nested and cross-origin iframe documents as well as the main page.
+- Native FloatWeb UIKit text controls use the entered family when iOS or the app bundle has that font; websites receive the same CSS font-family name. A font name alone does not install or embed a missing .ttf/.otf file.
 - Per-site text scale independent from the existing whole-page zoom.
 - Built-in extension center: dark website mode, enhanced typography and popup protection.
 - Reader overlay for text-focused reading.
@@ -34,8 +35,9 @@ It builds directly from `FloatWeb-3.2-ChatGPT/`, packages an unsigned IPA, and u
 
 1. Open two ordinary sites and verify tab state is retained while switching.
 2. Set desktop mode for one site; verify a different site remains in mobile mode.
-3. Set different fonts and text scales on two sites; verify preferences remain site-specific after reload.
-4. Toggle dark website mode and popup protection in the extension center.
-5. Open and close Reader Mode on a long article.
-6. Translate a page, save it as PDF, and generate a QR code.
-7. Test AirPlay with a direct MP4, a captured HLS stream, a single-buffer unencrypted MSE stream, then a site with split audio/video MSE buffers. Record failures separately; the last case is currently expected to be unsupported.
+3. Enter a font-family name in Menu → Tiện ích → Font chữ cho app + website; verify FloatWeb screens and several websites (including cross-origin video iframes) use that same family after reload.
+4. Change text scale on two sites and verify the scale remains site-specific.
+5. Toggle dark website mode and popup protection in the extension center.
+6. Open and close Reader Mode on a long article.
+7. Translate a page, save it as PDF, and generate a QR code.
+8. Test AirPlay with a direct MP4, a captured HLS stream, a single-buffer unencrypted MSE stream, then a site with split audio/video MSE buffers. Record failures separately; the last case is currently expected to be unsupported.
