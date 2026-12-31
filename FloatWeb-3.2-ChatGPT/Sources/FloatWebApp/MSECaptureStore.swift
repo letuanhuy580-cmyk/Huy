@@ -495,16 +495,20 @@ final class MSECaptureStore {
         guard let first = current.first,
               let firstMapURL = initializationFiles[first.initializationName] else { return nil }
 
-        // RFC 8216 forbids changing TARGETDURATION after a live playlist has
-        // been published. Freeze it on the first playable window with one second
-        // of headroom above the longest observed segment (2.0s source chunks -> 3s).
+        // Keep a stable, deliberately generous target duration for this live
+        // relay. MSE players can pause appending while replacing MediaSource /
+        // SourceBuffer; with a 3s target duration CoreMedia declares the playlist
+        // stale after only 4.5s (1.5x target duration), before the next generation
+        // has enough fragments to publish. 30s gives that handoff room without
+        // changing the actual 2s media-fragment durations.
         let observedMaxDuration = current.map(\.duration).max() ?? 1
         let targetDuration = fixedTargetDuration
-            ?? max(1, Int(observedMaxDuration.rounded()) + 1)
+            ?? max(30, Int(observedMaxDuration.rounded()) + 1)
         let totalDuration = current.reduce(0) { $0 + $1.duration }
         if !finished {
-            guard current.count >= 6,
-                  totalDuration >= Double(targetDuration * 3) else { return nil }
+            // Buffer readiness is independent of TARGETDURATION. Requiring
+            // targetDuration * 3 here would accidentally require 90s of media.
+            guard current.count >= 6, totalDuration >= 6.0 else { return nil }
         }
         if fixedTargetDuration == nil { fixedTargetDuration = targetDuration }
         var playlist = [
