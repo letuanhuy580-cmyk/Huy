@@ -13,6 +13,11 @@ final class AirPlayLogsViewController: UIViewController {
     private let sendButton = UIButton(type: .system)
     private var refreshTimer: Timer?
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        BrowserFontManager.apply(to: view)
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Nhật ký AirPlay"

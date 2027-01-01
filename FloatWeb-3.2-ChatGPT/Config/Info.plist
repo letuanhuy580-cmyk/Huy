@@ -7,7 +7,7 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.huy.floatweb.airplay</string>
 	<key>CFBundleDisplayName</key>
-	<string>FloatWeb</string>
+	<string>FloatWeb ChatGPT</string>
 	<key>CFBundleName</key>
 	<string>FloatWeb</string>
 	<key>LSRequiresIPhoneOS</key>
@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.2.0</string>
+	<string>3.3.0</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>4</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>FloatWeb cần mạng nội bộ để TV nhận được video từ iPhone qua AirPlay.</string>
 	<key>NSAppTransportSecurity</key>

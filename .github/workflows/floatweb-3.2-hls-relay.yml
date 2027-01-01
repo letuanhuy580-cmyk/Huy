@@ -1,4 +1,4 @@
-name: FloatWeb 3.2 ChatGPT Build
+name: FloatWeb 3.3 ChatGPT Build
 
 'on':
   push:
@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: true
 
-      - name: Restore editable FloatWeb 3.2 ChatGPT source
+      - name: Restore editable FloatWeb 3.3 ChatGPT source
         id: restore
         shell: bash
         run: |
@@ -99,7 +99,7 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### FloatWeb 3.2 ChatGPT compile errors"
+            echo "### FloatWeb 3.3 ChatGPT compile errors"
             echo '---'
             grep -E "error:|BUILD FAILED" build.log | sort -u | head -n 80 || true
             echo '---'
@@ -123,14 +123,14 @@ jobs:
           plutil -lint "$APP/Info.plist"
           mkdir -p "$RUNNER_TEMP/package/Payload"
           ditto "$APP" "$RUNNER_TEMP/package/Payload/FloatWeb.app"
-          (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/FloatWeb-3.2-ChatGPT-unsigned.ipa" Payload)
-          test -s "$GITHUB_WORKSPACE/FloatWeb-3.2-ChatGPT-unsigned.ipa"
+          (cd "$RUNNER_TEMP/package" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/FloatWeb-3.3-ChatGPT-unsigned.ipa" Payload)
+          test -s "$GITHUB_WORKSPACE/FloatWeb-3.3-ChatGPT-unsigned.ipa"
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v4
         with:
-          name: FloatWeb-3.2-ChatGPT-iOS-unsigned-IPA
-          path: FloatWeb-3.2-ChatGPT-unsigned.ipa
+          name: FloatWeb-3.3-ChatGPT-iOS-unsigned-IPA
+          path: FloatWeb-3.3-ChatGPT-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
 
@@ -141,9 +141,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="floatweb-3.2-chatgpt-build-${GITHUB_RUN_NUMBER}"
+          TAG="floatweb-3.3-chatgpt-build-${GITHUB_RUN_NUMBER}"
           cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
-          FloatWeb 3.2 — ChatGPT
+          FloatWeb 3.3 — ChatGPT
 
           Bản thử nghiệm dành cho iOS. IPA chưa ký; cần ký trước khi cài đặt.
 
@@ -153,8 +153,8 @@ jobs:
           Build thành công chỉ xác nhận biên dịch và đóng gói. Hãy thử trên thiết bị thật.
           EOF
           gh release create "$TAG" \
-            "$GITHUB_WORKSPACE/FloatWeb-3.2-ChatGPT-unsigned.ipa#FloatWeb 3.2 ChatGPT IPA (unsigned)" \
+            "$GITHUB_WORKSPACE/FloatWeb-3.3-ChatGPT-unsigned.ipa#FloatWeb 3.3 ChatGPT IPA (unsigned)" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "FloatWeb 3.2 — ChatGPT · Build #${GITHUB_RUN_NUMBER}" \
+            --title "FloatWeb 3.3 — ChatGPT · Build #${GITHUB_RUN_NUMBER}" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
