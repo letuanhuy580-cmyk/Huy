@@ -2,12 +2,15 @@ import UIKit
 import Foundation
 
 final class AirPlayLogsViewController: UIViewController {
+    /// Called after the log screen closes; the Settings screen can close itself
+    /// before the browser reloads the current page.
+    var onPrepareCapture: (() -> Void)?
+
     private let statusLabel = UILabel()
+    private let instructionLabel = UILabel()
     private let textView = UITextView()
-    private let refreshButton = UIButton(type: .system)
-    private let copyButton = UIButton(type: .system)
-    private let shareButton = UIButton(type: .system)
-    private let clearButton = UIButton(type: .system)
+    private let prepareButton = UIButton(type: .system)
+    private let sendButton = UIButton(type: .system)
     private var refreshTimer: Timer?
 
     override func viewDidLoad() {
@@ -19,21 +22,15 @@ final class AirPlayLogsViewController: UIViewController {
             target: self,
             action: #selector(closeViewer)
         )
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            title: "Thử video",
-            style: .plain,
-            target: self,
-            action: #selector(openVideoTest)
-        )
         configureInterface()
-        refreshLogs(scrollToEnd: true)
+        refreshLogs()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refreshLogs(scrollToEnd: false)
+            self?.refreshLogs()
         }
     }
 
@@ -50,39 +47,47 @@ final class AirPlayLogsViewController: UIViewController {
         statusLabel.numberOfLines = 0
         statusLabel.text = "Đang đọc nhật ký…"
 
+        instructionLabel.translatesAutoresizingMaskIntoConstraints = false
+        instructionLabel.font = .systemFont(ofSize: 13)
+        instructionLabel.textColor = .secondaryLabel
+        instructionLabel.numberOfLines = 0
+        instructionLabel.text =
+            "1. Chạm “Chuẩn bị log” để xóa log cũ và tải lại trang đang mở.\n" +
+            "2. Phát video, thử AirPlay và chờ lỗi xảy ra hoặc bị ngắt.\n" +
+            "3. Quay lại đây, chạm “Gửi log” và chọn nơi gửi tệp cho nhà phát triển."
+
         textView.translatesAutoresizingMaskIntoConstraints = false
         textView.isEditable = false
         textView.isSelectable = true
         textView.alwaysBounceVertical = true
         textView.backgroundColor = .secondarySystemBackground
         textView.textColor = .label
-        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
         textView.layer.cornerRadius = 12
         textView.clipsToBounds = true
         textView.textContainerInset = UIEdgeInsets(top: 12, left: 10, bottom: 12, right: 10)
-        textView.text = "Chưa có log. Mở một video hoặc thử AirPlay để tạo sự kiện."
 
-        configureActionButton(refreshButton, title: "Làm mới", symbol: "arrow.clockwise", action: #selector(refreshTapped))
-        configureActionButton(copyButton, title: "Sao chép", symbol: "doc.on.doc", action: #selector(copyTapped))
-        configureActionButton(shareButton, title: "Chia sẻ", symbol: "square.and.arrow.up", action: #selector(shareTapped))
-        configureActionButton(clearButton, title: "Xóa log", symbol: "trash", action: #selector(clearTapped))
-        clearButton.tintColor = .systemRed
+        configureButton(prepareButton, title: "Chuẩn bị log", symbol: "arrow.clockwise", primary: false)
+        prepareButton.addTarget(self, action: #selector(prepareTapped), for: .touchUpInside)
+        configureButton(sendButton, title: "Gửi log", symbol: "square.and.arrow.up", primary: true)
+        sendButton.addTarget(self, action: #selector(sendTapped), for: .touchUpInside)
 
-        let actions = UIStackView(arrangedSubviews: [refreshButton, copyButton, shareButton, clearButton])
+        let actions = UIStackView(arrangedSubviews: [prepareButton, sendButton])
         actions.translatesAutoresizingMaskIntoConstraints = false
         actions.axis = .horizontal
         actions.alignment = .fill
         actions.distribution = .fillEqually
-        actions.spacing = 7
+        actions.spacing = 10
 
         let pathLabel = UILabel()
         pathLabel.translatesAutoresizingMaskIntoConstraints = false
         pathLabel.font = .systemFont(ofSize: 11)
         pathLabel.textColor = .tertiaryLabel
         pathLabel.numberOfLines = 2
-        pathLabel.text = "Tệp: Documents/FloatWeb-AirPlay-Diagnostics.log • tự cập nhật mỗi 2 giây"
+        pathLabel.text = "Tệp chia sẻ: FloatWeb-AirPlay-Diagnostics.log"
 
         view.addSubview(statusLabel)
+        view.addSubview(instructionLabel)
         view.addSubview(textView)
         view.addSubview(actions)
         view.addSubview(pathLabel)
@@ -92,44 +97,41 @@ final class AirPlayLogsViewController: UIViewController {
             statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
             statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
 
+            instructionLabel.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 9),
+            instructionLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
+            instructionLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
+
             actions.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             actions.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             actions.bottomAnchor.constraint(equalTo: pathLabel.topAnchor, constant: -8),
-            actions.heightAnchor.constraint(equalToConstant: 46),
+            actions.heightAnchor.constraint(equalToConstant: 48),
 
             pathLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 14),
             pathLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -14),
             pathLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
 
-            textView.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 10),
+            textView.topAnchor.constraint(equalTo: instructionLabel.bottomAnchor, constant: 10),
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             textView.bottomAnchor.constraint(equalTo: actions.topAnchor, constant: -10)
         ])
     }
 
-    private func configureActionButton(_ button: UIButton, title: String, symbol: String, action: Selector) {
+    private func configureButton(_ button: UIButton, title: String, symbol: String, primary: Bool) {
         button.translatesAutoresizingMaskIntoConstraints = false
-        button.setTitle(title, for: .normal)
-        button.setImage(UIImage(systemName: symbol), for: .normal)
-        button.tintColor = .systemBlue
-        button.setTitleColor(.systemBlue, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        button.backgroundColor = .secondarySystemBackground
-        button.layer.cornerRadius = 10
-        button.layer.borderWidth = 1
-        button.layer.borderColor = UIColor.separator.cgColor
-        button.addTarget(self, action: action, for: .touchUpInside)
+        var configuration = UIButton.Configuration.filled()
+        configuration.title = title
+        configuration.image = UIImage(systemName: symbol)
+        configuration.imagePadding = 7
+        configuration.cornerStyle = .large
+        configuration.baseBackgroundColor = primary ? .systemBlue : .secondarySystemBackground
+        configuration.baseForegroundColor = primary ? .white : .label
+        button.configuration = configuration
         button.accessibilityLabel = title
     }
 
-    @objc private func refreshTapped() {
-        refreshLogs(scrollToEnd: true)
-    }
-
-    private func refreshLogs(scrollToEnd: Bool) {
-        // readLogSnapshot waits on the logger's serial queue, so all queued appends
-        // finish before this screen reads the file.
+    private func refreshLogs() {
+        // readLogSnapshot waits for queued appends so this screen never reads a partial write.
         let snapshot = AirPlayDiagnostics.shared.readLogSnapshot()
         let lineCount = snapshot.text.isEmpty ? 0 : snapshot.text.split(separator: "\n").count
         let size = ByteCountFormatter.string(fromByteCount: Int64(snapshot.byteCount), countStyle: .file)
@@ -145,70 +147,46 @@ final class AirPlayLogsViewController: UIViewController {
             statusLabel.textColor = .secondaryLabel
         }
         statusLabel.text = status
-
-        let shouldFollow = scrollToEnd ||
-            (textView.contentOffset.y + textView.bounds.height >= textView.contentSize.height - 48)
-        let visibleText = snapshot.text.isEmpty
-            ? "Chưa có sự kiện nào được ghi.\n\nMở một video, bấm AirPlay hoặc thử chuyển ứng dụng. Màn hình này sẽ tự cập nhật."
+        textView.text = snapshot.text.isEmpty
+            ? "Chưa có sự kiện nào. Hãy chuẩn bị log, tải lại trang và thử phát video."
             : snapshot.text
-        if textView.text != visibleText {
-            textView.text = visibleText
-        }
-        if shouldFollow, !visibleText.isEmpty {
-            let end = NSRange(location: max(0, (visibleText as NSString).length - 1), length: 0)
-            textView.scrollRangeToVisible(end)
-        }
     }
 
-    @objc private func copyTapped() {
+    @objc private func prepareTapped() {
+        let alert = UIAlertController(
+            title: "Bắt đầu phiên log mới?",
+            message: "FloatWeb sẽ xóa log cũ, đóng màn hình này và tải lại trang hiện tại. Sau đó anh hãy phát video, thử AirPlay và quay lại gửi log.",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Để sau", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Xóa log và tải lại", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            AirPlayDiagnostics.shared.clearLog()
+            self.refreshLogs()
+            self.dismiss(animated: true) { [weak self] in
+                self?.onPrepareCapture?()
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    @objc private func sendTapped() {
         let snapshot = AirPlayDiagnostics.shared.readLogSnapshot()
-        guard !snapshot.text.isEmpty else {
-            showMessage("Chưa có nội dung log để sao chép.")
-            return
-        }
-        UIPasteboard.general.string = snapshot.text
-        showMessage("Đã sao chép \(snapshot.text.split(separator: "\n").count) dòng log.")
-    }
-
-    @objc private func shareTapped() {
-        guard let url = AirPlayDiagnostics.shared.logFileURLForSharing() else {
-            showMessage("Chưa có file log để chia sẻ.")
+        guard !snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let url = AirPlayDiagnostics.shared.logFileURLForSharing() else {
+            showMessage("Chưa có log để gửi. Hãy chạm “Chuẩn bị log”, thử lại lỗi rồi gửi log.")
             return
         }
         let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         if let popover = activity.popoverPresentationController {
-            popover.sourceView = shareButton
-            popover.sourceRect = shareButton.bounds
+            popover.sourceView = sendButton
+            popover.sourceRect = sendButton.bounds
         }
         present(activity, animated: true)
     }
 
-    @objc private func clearTapped() {
-        let alert = UIAlertController(
-            title: "Xóa nhật ký AirPlay?",
-            message: "Log cũ sẽ được xóa. FloatWeb tiếp tục ghi log mới ngay sau đó.",
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: "Giữ lại", style: .cancel))
-        alert.addAction(UIAlertAction(title: "Xóa log", style: .destructive, handler: { [weak self] _ in
-            AirPlayDiagnostics.shared.clearLog()
-            self?.refreshLogs(scrollToEnd: true)
-        }))
-        present(alert, animated: true)
-    }
-
     @objc private func closeViewer() {
         dismiss(animated: true)
-    }
-
-    @objc private func openVideoTest() {
-        let controller = AirPlayDiagnosticsTestViewController()
-        if let navigationController {
-            navigationController.pushViewController(controller, animated: true)
-        } else {
-            let navigation = UINavigationController(rootViewController: controller)
-            present(navigation, animated: true)
-        }
     }
 
     private func showMessage(_ message: String) {

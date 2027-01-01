@@ -3,6 +3,7 @@ import WebKit
 
 final class SettingsViewController: UITableViewController {
     var onModeSelected: ((HiddenAirPlayMode) -> Void)?
+    var onPrepareLogCapture: (() -> Void)?
 
     private enum Section: Int, CaseIterable {
         case hiddenAirPlay
@@ -122,7 +123,14 @@ final class SettingsViewController: UITableViewController {
     }
 
     private func showLogs() {
-        let navigation = UINavigationController(rootViewController: AirPlayLogsViewController())
+        let logs = AirPlayLogsViewController()
+        logs.onPrepareCapture = { [weak self] in
+            guard let self else { return }
+            self.dismiss(animated: true) { [weak self] in
+                self?.onPrepareLogCapture?()
+            }
+        }
+        let navigation = UINavigationController(rootViewController: logs)
         navigation.modalPresentationStyle = .pageSheet
         present(navigation, animated: true)
     }

@@ -109,7 +109,8 @@ final class CastViewController: UIViewController {
         routePicker.prioritizesVideoDevices = true
         routePicker.accessibilityLabel = "Chọn TV AirPlay"
 
-        let header = UIStackView(arrangedSubviews: [closeButton, titleLabel, switchButton, routePicker])
+        // Keep the primary AirPlay picker on the LEFT so the instruction matches the visible control.
+        let header = UIStackView(arrangedSubviews: [closeButton, routePicker, titleLabel, switchButton])
         header.axis = .horizontal
         header.alignment = .center
         header.spacing = 10
@@ -170,9 +171,12 @@ final class CastViewController: UIViewController {
     }
 
     private func updateHint() {
-        hintLabel.text = lastConfirmedExternalPlaybackActive
-            ? "Đã xác nhận phát qua AirPlay. Giữ FloatWeb mở trong lúc xem."
-            : "Chưa truyền lên TV. Nhấn biểu tượng AirPlay góc trên để chọn TV."
+        let status = lastConfirmedExternalPlaybackActive
+            ? "Đã xác nhận phát qua AirPlay."
+            : "Chạm nút AirPlay ở BÊN TRÁI khung phát để chọn TV."
+        hintLabel.text = status +
+            "\nNếu video website bị ngắt, hãy mở Trung tâm điều khiển → Phản chiếu màn hình → chọn TV. " +
+            "Cách này phản chiếu màn hình iPhone, phù hợp làm phương án dự phòng khi luồng AirPlay của website không ổn định."
     }
 
     // MARK: - Playback

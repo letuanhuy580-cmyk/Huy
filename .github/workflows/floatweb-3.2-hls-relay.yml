@@ -133,3 +133,28 @@ jobs:
           path: FloatWeb-3.2-ChatGPT-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish downloadable GitHub release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="floatweb-3.2-chatgpt-build-${GITHUB_RUN_NUMBER}"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          FloatWeb 3.2 — ChatGPT
+
+          Bản thử nghiệm dành cho iOS. IPA chưa ký; cần ký trước khi cài đặt.
+
+          Hướng dẫn AirPlay, phương án dự phòng Phản chiếu màn hình và cách gửi nhật ký:
+          https://github.com/letuanhuy580-cmyk/Huy/tree/experiment/floatweb-3.2-hls-relay/FloatWeb-3.2-ChatGPT
+
+          Build thành công chỉ xác nhận biên dịch và đóng gói. Hãy thử trên thiết bị thật.
+          EOF
+          gh release create "$TAG" \
+            "$GITHUB_WORKSPACE/FloatWeb-3.2-ChatGPT-unsigned.ipa#FloatWeb 3.2 ChatGPT IPA (unsigned)" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "FloatWeb 3.2 — ChatGPT · Build #${GITHUB_RUN_NUMBER}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

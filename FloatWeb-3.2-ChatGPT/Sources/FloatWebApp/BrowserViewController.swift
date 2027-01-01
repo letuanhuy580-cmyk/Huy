@@ -657,6 +657,15 @@ final class BrowserViewController: UIViewController {
     private func showSettings() {
         let settings = SettingsViewController()
         settings.onModeSelected = { [weak self] mode in self?.applyHiddenAirPlayMode(mode) }
+        settings.onPrepareLogCapture = { [weak self] in
+            guard let self, let webView = self.activeTab?.webView else { return }
+            let host = webView.url?.host ?? "unknown"
+            webView.reload()
+            AirPlayDiagnostics.shared.record(event: "diagnostics.capture_page_reloaded", fields: [
+                "pageHost": host
+            ])
+            self.showNotice("Đã xóa log cũ và tải lại trang. Hãy phát video, thử AirPlay, chờ lỗi rồi vào Nhật ký AirPlay để gửi log.")
+        }
         presentSheet(settings)
     }
 
